@@ -15,6 +15,10 @@ import logging
 import argparse
 import pandas as pd
 import numpy as np
+import matplotlib
+
+# 本工具只做 savefig，固定 Agg 后端，避免在图形登录会话里连 X 后因会话断连卡死
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from datetime import datetime, timedelta
 from pandas.plotting import table
@@ -52,7 +56,7 @@ def read_args():
 
 def merge_data(start_date='', end_date='', csv_path=os.getcwd(), mode='memory'):
     num = 0
-    merge_path = '/tmp/memPrediction.' + str(USER) + '.merge.csv'
+    merge_path = '/tmp/memPrediction.%s.%s.%d.merge.csv' % (USER, mode, os.getpid())
     unit = common_lsf.get_lsf_unit_for_limits()
 
     if mode == 'memory':
@@ -77,8 +81,10 @@ def merge_data(start_date='', end_date='', csv_path=os.getcwd(), mode='memory'):
                     df.reset_index(inplace=True)
             elif hasattr(config, 'job_format') and config.job_format.lower() == 'sqlite':
                 name = file.replace('.db', '')
+
                 if not name or not name.isdigit() or len(name) != 8:
                     continue
+
                 file_date = datetime.strptime(name, '%Y%m%d')
 
                 if datetime.strptime(start_date, '%Y-%m-%d') <= file_date <= datetime.strptime(end_date, '%Y-%m-%d'):
@@ -123,9 +129,12 @@ def merge_data(start_date='', end_date='', csv_path=os.getcwd(), mode='memory'):
         logger.error("Could not find merge data result, please check data source!")
         sys.exit(1)
     else:
-        total_df = pd.read_csv(merge_path)
-        total_df = total_df.drop_duplicates(subset=['job_id'], keep='first')
-        os.remove(merge_path)
+        try:
+            total_df = pd.read_csv(merge_path)
+            total_df = total_df.drop_duplicates(subset=['job_id'], keep='first')
+        finally:
+            if os.path.exists(merge_path):
+                os.remove(merge_path)
 
     logger.debug("dataframe: %s\n" % str(total_df.describe()))
 
@@ -136,7 +145,7 @@ def get_mem_predict_value(job_description, unit='MB'):
     mem_predict_value = 0
 
     if job_description:
-        if my_match := re.match(r'.*ALLOC_MEMORY_USER=memoryPrediction\(.*=(\d+(\.\d+)*)%s\)' % unit, str(job_description)):
+        if my_match := re.match(r'.*ALLOC_MEMORY_USER=(?:memoryPrediction|memPrediction)\(.*=(\d+(\.\d+)*)%s\)' % unit, str(job_description)):
             mem_predict_value = float(my_match.group(1))
 
     return mem_predict_value
@@ -205,6 +214,7 @@ class MemoryReport:
             time_diff = finish_times - start_times
 
             mask = time_diff < pd.Timedelta(0)
+
             if mask.any():
                 # Add one year (365 days) to negative differences
                 time_diff.loc[mask] = time_diff.loc[mask] + pd.Timedelta(days=365)
@@ -216,9 +226,9 @@ class MemoryReport:
             self.df["run_time"] = pd.Timedelta(0)
             self.df["total_hours"] = 1 / 3600
 
-        self.df['run_time'].fillna(pd.Timedelta(0), inplace=True)
-        self.df['total_hours'].fillna(1 / 3600, inplace=True)
-        self.df = self.df[self.df["run_time"] >= pd.Timedelta(minutes=self.min_runtime)]
+        self.df['run_time'] = self.df['run_time'].fillna(pd.Timedelta(0))
+        self.df['total_hours'] = self.df['total_hours'].fillna(1 / 3600)
+        self.df = self.df[self.df["run_time"] >= pd.Timedelta(minutes=self.min_runtime)].copy()
         logger.debug("df runtime: \n %s \n df total_hours \n  %s" % (str(self.df["run_time"]), str(self.df["total_hours"])))
 
     def data_process(self):
@@ -341,7 +351,7 @@ class MemoryReport:
 
         plt.legend()
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$OVERALL_HISTOGRAM'] = picture_dir
 
@@ -359,7 +369,7 @@ class MemoryReport:
         plt.xlabel("max mem(GB)")
         plt.ylabel("rusage_mem(GB)")
         plt.savefig(picture_dic)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$OVERALL_SCATTER'] = picture_dic
 
@@ -383,13 +393,13 @@ class MemoryReport:
         plt.xlabel("max mem(GB)")
         plt.ylabel("pre_mem(GB)")
         plt.savefig(picture_dic)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$ML_PRE_SCATTER'] = picture_dic
 
     def draw_difference_sum_histogram(self):
         picture_dic = os.path.join(self.picture_dir, 'rusage_and_max_difference_sum.png')
-        rusage_sum_diff = (self.df["rusage_mem"] - self.df["max_mem"]).groupby(self.df["max_mem_interval"]).sum()
+        rusage_sum_diff = (self.df["rusage_mem"] - self.df["max_mem"]).groupby(self.df["max_mem_interval"], observed=False).sum()
         rusage_sum_diff = [round(value / 1024, 2) for value in rusage_sum_diff]
         colors = ["orange" if value > 0 else "green" for value in rusage_sum_diff]
 
@@ -405,14 +415,14 @@ class MemoryReport:
             plt.text(rect.get_x() + rect.get_width() / 2, height + 3, str(height), ha="center", va="bottom")
 
         plt.savefig(picture_dic)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$DIFFERENCE_SUM_HISTOGRAM'] = picture_dic
 
     def draw_pre_difference_sum_histogram(self):
         picture_dic = os.path.join(self.picture_dir, 'pre_and_max_difference_sum.png')
         ml_df = self.df[self.df['pre_mem'] != 0]
-        rusage_sum_diff = (ml_df["rusage_mem"] - ml_df["max_mem"]).groupby(ml_df["max_mem_interval"]).sum()
+        rusage_sum_diff = (ml_df["rusage_mem"] - ml_df["max_mem"]).groupby(ml_df["max_mem_interval"], observed=False).sum()
         rusage_sum_diff = [round(value / 1024, 2) for value in rusage_sum_diff]
         colors = ["orange" if value > 0 else "green" for value in rusage_sum_diff]
 
@@ -428,13 +438,13 @@ class MemoryReport:
             plt.text(rect.get_x() + rect.get_width() / 2, height + 3, str(height), ha="center", va="bottom")
 
         plt.savefig(picture_dic)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$PRE_DIFFERENCE_SUM_HISTOGRAM'] = picture_dic
 
     def draw_difference_value_histogram(self):
         picture_dir = os.path.join(self.picture_dir, 'rusage_and_max_difference_value.png')
-        rusage_avg_diff = (self.df["rusage_mem"] - self.df["max_mem"]).groupby(self.df["max_mem_interval"]).mean()
+        rusage_avg_diff = (self.df["rusage_mem"] - self.df["max_mem"]).groupby(self.df["max_mem_interval"], observed=False).mean()
         rusage_avg_diff = [round(value, 2) for value in rusage_avg_diff]
         colors = ["orange" if value > 0 else "green" for value in rusage_avg_diff]
 
@@ -450,14 +460,14 @@ class MemoryReport:
             plt.text(rect.get_x() + rect.get_width() / 2, height + 3, str(height), ha="center", va="bottom")
 
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$DIFFERENCE_VALUE_HISTOGRAM'] = picture_dir
 
     def draw_pre_difference_value_histogram(self):
         picture_dir = os.path.join(self.picture_dir, 'pre_and_max_difference_value.png')
         ml_df = self.df[self.df['pre_mem'] != 0]
-        rusage_avg_diff = (ml_df["pre_mem"] - ml_df["max_mem"]).groupby(ml_df["max_mem_interval"]).mean()
+        rusage_avg_diff = (ml_df["pre_mem"] - ml_df["max_mem"]).groupby(ml_df["max_mem_interval"], observed=False).mean()
         rusage_avg_diff = [round(value, 2) for value in rusage_avg_diff]
         colors = ["orange" if value > 0 else "green" for value in rusage_avg_diff]
 
@@ -473,13 +483,13 @@ class MemoryReport:
             plt.text(rect.get_x() + rect.get_width() / 2, height + 3, str(height), ha="center", va="bottom")
 
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$PRE_DIFFERENCE_VALUE_HISTOGRAM'] = picture_dir
 
     def draw_difference_rate_histogram(self):
         picture_dir = os.path.join(self.picture_dir, 'rusage_and_max_difference_rate.png')
-        rusage_avg_diff_rate = list(((self.df['rusage_mem'] - self.df["max_mem"]) / self.df["max_mem"] * 100).groupby(self.df['max_mem_interval']).mean())
+        rusage_avg_diff_rate = list(((self.df['rusage_mem'] - self.df["max_mem"]) / self.df["max_mem"] * 100).groupby(self.df['max_mem_interval'], observed=False).mean())
         colors = ["orange" if value > 0 else "green" for value in rusage_avg_diff_rate]
         rusage_avg_diff_rate = [round(value, 0) for value in rusage_avg_diff_rate]
 
@@ -495,14 +505,14 @@ class MemoryReport:
             plt.text(rect.get_x() + rect.get_width() / 2, height + 3, str(height), ha="center", va="bottom")
 
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$DIFFERENCE_RATE_HISTOGRAM'] = picture_dir
 
     def draw_pre_difference_rate_histogram(self):
         picture_dir = os.path.join(self.picture_dir, 'pre_and_max_difference_rate.png')
         ml_df = self.df[self.df['pre_mem'] != 0]
-        rusage_avg_diff_rate = list(((ml_df['pre_mem'] - ml_df["max_mem"]) / ml_df["max_mem"] * 100).groupby(ml_df['max_mem_interval']).mean())
+        rusage_avg_diff_rate = list(((ml_df['pre_mem'] - ml_df["max_mem"]) / ml_df["max_mem"] * 100).groupby(ml_df['max_mem_interval'], observed=False).mean())
         colors = ["orange" if value > 0 else "green" for value in rusage_avg_diff_rate]
         rusage_avg_diff_rate = [round(value, 0) for value in rusage_avg_diff_rate]
 
@@ -517,14 +527,14 @@ class MemoryReport:
             plt.text(rect.get_x() + rect.get_width() / 2, height + 3, str(height), ha="center", va="bottom")
 
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$PRE_DIFFERENCE_RATE_HISTOGRAM'] = picture_dir
 
     def draw_overall_mem_efficient(self):
         # mem efficient
         picture_dir = os.path.join(self.picture_dir, 'rusage_efficienct.png')
-        efficient_list = (self.df["rusage_mem"] / self.df["max_mem"]).groupby(self.df['max_mem_interval']).mean()
+        efficient_list = (self.df["rusage_mem"] / self.df["max_mem"]).groupby(self.df['max_mem_interval'], observed=False).mean()
         efficient_list = [round(value, 2) for value in efficient_list]
         colors = ["blue" if value > 1 else "orange" for value in efficient_list]
 
@@ -540,13 +550,13 @@ class MemoryReport:
             plt.text(rect.get_x() + rect.get_width() / 2, height + 3, str(height), ha="center", va="bottom")
 
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$MEM_EFFICIENT_INVERSE'] = picture_dir
 
     def draw_non_rusage_mem_histogram(self):
         picture_dir = os.path.join(self.picture_dir, 'non_rusage_job_count.png')
-        non_rusage_list = (self.df.groupby(self.df['max_mem_interval']))['rusage_mem'].apply(lambda x: (x <= 0).sum())
+        non_rusage_list = (self.df.groupby(self.df['max_mem_interval'], observed=False))['rusage_mem'].apply(lambda x: (x <= 0).sum())
 
         plt.figure(figsize=(9, 9))
         diff_bar = plt.bar(self.x, non_rusage_list, alpha=0.8)
@@ -559,7 +569,7 @@ class MemoryReport:
             plt.text(rect.get_x() + rect.get_width() / 2, height + 3, str(height), ha="center", va="bottom")
 
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$NON_RUSAGE_MEMORY_HISTOGRAM'] = picture_dir
 
@@ -620,7 +630,7 @@ class MemoryReport:
 
         plt.tight_layout()
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$RUASGE_USER_MIX'] = picture_dir
 
@@ -639,7 +649,7 @@ class MemoryReport:
 
         table(ax, table_user_df.round(0), loc='center')
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$RUASGE_USER_TABLE'] = picture_dir
 
@@ -652,7 +662,7 @@ class MemoryReport:
         plt.pie(top10_user_data["over_rusage_sum"], labels=top10_user_data.index, autopct='%1.1f%%', pctdistance=0.9)
         plt.legend(loc="center right")
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$RUSAGE_USER_PIE'] = picture_dir
 
@@ -720,7 +730,7 @@ class MemoryReport:
         plt.pie(top10_user_data["over_mem_hours"], labels=top10_user_data.index, autopct='%1.1f%%', pctdistance=0.9)
         plt.legend(loc="center right")
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$MEM_RUNTIME_PIE'] = picture_dir
 
@@ -762,7 +772,7 @@ class MemoryReport:
         plt.pie(top10_user_data["under_mem_hours"], labels=top10_user_data.index, autopct='%1.1f%%', pctdistance=0.9)
         plt.legend(loc="center right")
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$MEM_RUNTIME_UNDER_PIE'] = picture_dir
 
@@ -798,14 +808,16 @@ class MemoryReport:
         plt.pie(top10_user_data["tolerance_over_rusage_sum"], labels=top10_user_data.index, autopct='%1.1f%%', pctdistance=0.9)
         plt.legend(loc="center right")
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$TOLERANCE_RUSAGE_USER_PIE'] = picture_dir
 
     def write_under_rusage_exit_table(self):
         table_name = 'user_under_rusage_exit.md'
         table_dir = os.path.join(self.table_dir, table_name)
-        self.user_df["sort_name"] = self.user_df["exit_rate"] * self.user_df["under_rusage_mean_rate"]
+        # merge_data keeps only DONE jobs, so exit_rate is always 0 and the
+        # old product key sorted by user name: sort by the real metric.
+        self.user_df["sort_name"] = self.user_df["under_rusage_mean_rate"]
         exit_user_df = self.user_df.sort_values("sort_name", inplace=False, ascending=False).head(15)
         exit_user_list = exit_user_df.index
         exit_user_df = exit_user_df.rename(columns={"under_rusage_sum": "under_rusage_sum(GB)", "under_rusage_mean": "under_rusage_mean(GB)"})
@@ -819,7 +831,8 @@ class MemoryReport:
 
     def draw_under_rusage_exit_histogram(self):
         picture_dir = os.path.join(self.picture_dir, 'under_exit_histogram.png')
-        self.user_df["sort_name"] = self.user_df["exit_rate"] * self.user_df["under_rusage_mean_rate"]
+        # Same DONE-only data as the table above: sort by the real metric.
+        self.user_df["sort_name"] = self.user_df["under_rusage_mean_rate"]
         exit_user_df = self.user_df.sort_values("sort_name", inplace=False, ascending=False).head(15)
         exit_user_list = exit_user_df.index
         lefts = range(len(exit_user_list))
@@ -836,13 +849,14 @@ class MemoryReport:
         for rect in bar1:
             height = rect.get_height()
             plt.text(rect.get_x() + rect.get_width() / 2, height + 3, str(height), ha="center", va="bottom")
+
         for rect in bar2:
             height = rect.get_height()
             plt.text(rect.get_x() + rect.get_width() / 2, height + 3, str(height), ha="center", va="bottom")
 
         plt.legend()
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$UNDER_RUASGE_HISTOGRAM'] = picture_dir
 
@@ -884,11 +898,23 @@ class MemoryReport:
             ml_mse = np.sqrt(MSE(ml_df['max_mem'], ml_df['pre_mem']))
             ml_mae = MAE(ml_df['max_mem'], ml_df['pre_mem'])
 
+        # human_df 为空是常态：esub 成为默认后所有 job 都带 pre_mem，
+        # 或 -min_rt 过滤后无剩余数据。此时人工预留口径没有样本可评估，记 0。
         human_df = self.df[self.df['pre_mem'] == 0]
-        human_mse = np.sqrt(MSE(human_df['max_mem'], human_df['rusage_mem']))
-        human_mae = MAE(human_df['max_mem'], human_df['rusage_mem'])
-        total_mse = np.sqrt(MSE(self.df['max_mem'], self.df['rusage_mem']))
-        total_mae = MAE(self.df['max_mem'], self.df['rusage_mem'])
+
+        if human_df.empty:
+            human_mse = 0
+            human_mae = 0
+        else:
+            human_mse = np.sqrt(MSE(human_df['max_mem'], human_df['rusage_mem']))
+            human_mae = MAE(human_df['max_mem'], human_df['rusage_mem'])
+
+        if self.df.empty:
+            total_mse = 0
+            total_mae = 0
+        else:
+            total_mse = np.sqrt(MSE(self.df['max_mem'], self.df['rusage_mem']))
+            total_mae = MAE(self.df['max_mem'], self.df['rusage_mem'])
 
         with open(table_dir, 'w') as tf:
             content = 'human rusage memory rmse: %s\n' % str(round(human_mse, 5))
@@ -912,7 +938,7 @@ class MemoryReport:
         for i in range(len(value_bins) - 1):
             x_label_list.append(r"%s-%s" % (str(value_bins[i]), str(value_bins[i + 1])))
 
-        ml_df = self.df[self.df['pre_mem'] != 0]
+        ml_df = self.df[self.df['pre_mem'] != 0].copy()
 
         if ml_df.empty:
             logger.error('Could not find memory prediction result, ignore predict_memory.table.')
@@ -921,7 +947,7 @@ class MemoryReport:
         ml_df['difference_value'] = (ml_df['max_mem'] - ml_df['pre_mem'])
         ml_df['difference_value'] = ml_df['difference_value'].abs()
 
-        human_df = self.df[self.df['pre_mem'] == 0]
+        human_df = self.df[self.df['pre_mem'] == 0].copy()
         human_df['difference_value'] = (human_df['max_mem'] - human_df['rusage_mem'])
         human_df['difference_value'] = human_df['difference_value'].abs()
 
@@ -972,7 +998,7 @@ class MemoryReport:
 
         plt.legend()
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         for column in predict_table_df.columns:
             predict_table_df[column] = predict_table_df[column].apply(lambda y: "{0:.0%}".format(y))
@@ -1006,8 +1032,6 @@ class MemoryReport:
             else:
                 title = 'More User: %s Index: %s 95%% < %s' % (top_user_data[i], str(i + 1), str(round(self.user_df.loc[top_user_data[i]]["95_quantile_mem"].tolist(), 2)))
 
-            user_hist_df['rusage_mem'].fillna(0, inplace=True)
-
             # figure
             plt.figure(figsize=(9, 9))
             bins = np.histogram(np.hstack((user_hist_df['max_mem'], user_hist_df['rusage_mem'])), bins=30)[1]
@@ -1020,7 +1044,7 @@ class MemoryReport:
             plt.ylabel('Job count')
             plt.title(title)
             plt.savefig(os.path.join(self.picture_dir, 'more.%s.hist.png' % str(top_user_data[i])))
-            plt.cla()
+            plt.close()
 
     def under_rusage_user_histogram(self):
         self.user_df["mem_hour_rate"] = (self.user_df["under_mem_hours"] / (self.user_df["under_mem_hours"].sum()) * 100).apply(lambda x: f'{x:.2f}%')
@@ -1045,8 +1069,6 @@ class MemoryReport:
             else:
                 title = 'Less User: %s Index: %s 95%% < %s' % (top_user_data[i], str(i + 1), str(round(self.user_df.loc[top_user_data[i]]["95_quantile_mem"].tolist(), 2)))
 
-            user_hist_df['rusage_mem'].fillna(0, inplace=True)
-
             # figure
             plt.figure(figsize=(9, 9))
             bins = np.histogram(np.hstack((user_hist_df['max_mem'], user_hist_df['rusage_mem'])), bins=30)[1]
@@ -1059,7 +1081,7 @@ class MemoryReport:
             plt.ylabel('Job count')
             plt.title(title)
             plt.savefig(os.path.join(self.picture_dir, 'less.%s.hist.png' % str(top_user_data[i])))
-            plt.cla()
+            plt.close()
 
 
 class SlotsReport:
@@ -1107,21 +1129,25 @@ class SlotsReport:
             self.df['start'] = pd.to_datetime(self.df["started_time"], format="%a-%b-%d %H:%M:%S", errors='coerce')
             self.df['end'] = pd.to_datetime(self.df['finished_time'], format="%a-%b-%d %H:%M:%S", errors='coerce')
         elif hasattr(config, 'job_format') and config.job_format.lower() == 'sqlite':
-            self.df['start'] = pd.to_datetime(self.df["started_time"], format="%a-%b-%d %H:%M:%S", errors='coerce')
-            self.df['end'] = pd.to_datetime(self.df['finished_time'], format="%a-%b-%d %H:%M:%S", errors='coerce')
+            self.df['start'] = pd.to_datetime(self.df["started_time"], format="%a %b %d %H:%M:%S", errors='coerce')
+            self.df['end'] = pd.to_datetime(self.df['finished_time'], format="%a %b %d %H:%M:%S", errors='coerce')
         else:
             self.df['start'] = pd.to_datetime(self.df["started_time"], format="%a %b %d %H:%M:%S", errors='coerce')
             self.df['end'] = pd.to_datetime(self.df['finished_time'], format="%a %b %d %H:%M:%S", errors='coerce')
 
         self.df.dropna(subset=['start', 'end'], inplace=True)
 
+        if self.df.empty:
+            logger.error("Could not parse started_time/finished_time, please check job_format and data source.")
+            sys.exit(1)
+
         self.df["run_time"] = (self.df["end"] - self.df['start']).dt.total_seconds()
-        self.df = self.df[self.df["run_time"] != 0]
+        self.df = self.df[self.df["run_time"] != 0].copy()
         self.df["processors_used"] = self.df["cpu_time"] / self.df["run_time"]
 
-        self.df["span_hosts"].fillna(0, inplace=True)
-        self.df["processors_requested"].fillna(1, inplace=True)
-        self.df = self.df[self.df["processors_requested"] != 1]
+        self.df["span_hosts"] = self.df["span_hosts"].fillna(0)
+        self.df["processors_requested"] = self.df["processors_requested"].fillna(1)
+        self.df = self.df[self.df["processors_requested"] != 1].copy()
 
         self.df["processors_utilization"] = self.df["processors_used"] / self.df["processors_requested"]
         self.df["interactive_mode"].astype('bool')
@@ -1165,7 +1191,7 @@ class SlotsReport:
         plt.pie(top10_user_data["over_processors_requested_sum"], labels=top10_user_data.index, autopct='%1.1f%%', pctdistance=0.9)
         plt.legend(loc="center right")
         plt.savefig(picture_dir)
-        plt.cla()
+        plt.close()
 
         self.picture_dic['$OVER_PROCESSORS_REQUESTED_USER_PIE'] = picture_dir
 

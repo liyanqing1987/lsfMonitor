@@ -3,11 +3,8 @@
 # File Name   : common_db_path.py
 # Author      : liyanqing.1987
 # Created On  : 2026-09-03
-# Description : Resolve a subsystem's db_path with fallback to the top-level
-#               config.py
-#
-#   Priority: config_<name>.db_path (if non-empty) > config.db_path/<name>
-#   > $LSFMONITOR_INSTALL_PATH/db/<name> (last resort when neither is set)
+# Description : Resolve a subsystem's db_path: config_<name>.db_path, else
+#               config.db_path/<name>, else $LSFMONITOR_INSTALL_PATH/db/<name>
 ################################
 
 import os

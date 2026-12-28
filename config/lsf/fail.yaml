@@ -1,0 +1,123 @@
+# FAIL diagnosis rules (evidence-based).
+#
+# Same position as pend.yaml / slow.yaml: structured findings for
+# programmatic consumers (bmonitor_cli --envelope / MCP job_diagnose).
+#
+# The lookup tables stay the PRIMARY mechanism: exit_code.yaml and
+# term_signal.yaml map closed enumerations (0-255 / TERM_* list) whose
+# meaning is stable everywhere — a table is complete and correct for
+# that job. These rules only add what a single-field table lookup
+# cannot: CROSS-FIELD conclusions (confirmed OOM, user cancel, walltime,
+# system-OOM suspect) with evidence, confidence and suggested actions.
+# The table results (exit_code_reason / term_signal_reason) feed the
+# evidence chain as facts.
+#
+# No counterfactual here on purpose: the job is already dead — "lower
+# mem to start now" is meaningless; for OOM the question is "how much
+# MORE memory", which is memPrediction / jobMine recovery territory
+# (pointed to by the actions).
+#
+# Facts are flat names built by "bmonitor_cli job <id> --diagnose fail":
+#   exit_code / term_signal / exit_code_reason / term_signal_reason /
+#   max_mem_mb / rusage_mem_mb / cpu_time / finished_time
+#
+# Matching order: high severity first, first hit wins. Expressions are
+# evaluated with common.safe_eval_expr (flat names, no attribute
+# access). Unmatched combinations are NOT guessed at (the raw code /
+# table text stays in the output).
+
+rules:
+  - id: FAIL_OOM_CONFIRMED
+    title: "确定性 OOM（重跑需加内存）"
+    severity: high
+    # TERM_OWNER/FORCE_OWNER/ADMIN mean an explicit kill, not an OOM: a user
+    # can bkill -9 a high-memory job, so a 90% ratio alone proves nothing
+    when: "term_signal == 'TERM_MEMLIMIT' or (exit_code == '137' and term_signal == '' and rusage_mem_mb > 0 and max_mem_mb / rusage_mem_mb >= 0.9)"
+    confidence: 0.9
+    summary: "内存峰值 {{max_mem_mb}}MB 已达预留 {{rusage_mem_mb}}MB 的 90% 以上后被杀——确定性 OOM，原内存重跑大概率复发，需加大预留（参考同 flow 历史恢复值或 memPrediction 预估）"
+    evidence: ["exit_code", "term_signal", "exit_code_reason", "term_signal_reason", "max_mem_mb", "rusage_mem_mb"]
+    actions:
+      - cmd: "jobmine_view diagnose <job_id>"
+        impact: "查该 flow 历史上失败后恢复成功时改了什么（如 rusage 32G→48G）"
+        requires_admin: false
+        reversible: false
+      - cmd: "bsub -R \"rusage[mem=<N>]\" <原命令>"
+        impact: "加大内存预留重跑（N 取历史恢复值，无历史时取峰值的 1.5-2 倍）"
+        requires_admin: false
+        reversible: false
+
+  - id: FAIL_OOM_SYSTEM_SUSPECT
+    title: "SIGKILL 但非 LSF 内存限额（怀疑系统级 OOM）"
+    severity: medium
+    # Reached only after FAIL_OOM_CONFIRMED, so the ratio is already < 0.9
+    when: "exit_code == '137' and term_signal == ''"
+    confidence: 0.7
+    summary: "收到 SIGKILL 但内存峰值 {{max_mem_mb}}MB 未达预留 {{rusage_mem_mb}}MB——不是 LSF 内存限额杀的；怀疑系统级 OOM（节点内存被同机作业挤占）或其他 SIGKILL 源，需上执行节点查证据"
+    evidence: ["exit_code", "term_signal", "exit_code_reason", "max_mem_mb", "rusage_mem_mb"]
+    actions:
+      - cmd: "bsub -q <queue> -m <exec_host> -Is \"dmesg -T | grep -i 'oom\\|killed process' | tail -5\""
+        impact: "在执行节点查系统 OOM killer 记录（机器未 closed、有权限时）"
+        requires_admin: false
+        reversible: false
+
+  - id: FAIL_KILLED_EXTERNAL
+    title: "被 LSF 外部信号终止（非 LSF 限额）"
+    severity: medium
+    # LSF reports TERM_EXTERNAL_SIGNAL when the kill came from outside the
+    # scheduler: node-level OOM killer, an admin/cleanup script, or a host
+    # failure. It must not be folded into "system OOM suspect" as fact
+    when: "exit_code == '137' and term_signal == 'TERM_EXTERNAL_SIGNAL'"
+    confidence: 0.6
+    summary: "SIGKILL 来自 LSF 之外（不是 LSF 内存/时限限额）：可能是节点级 OOM killer、管理员或清理脚本、宿主机故障；内存峰值 {{max_mem_mb}}MB / 预留 {{rusage_mem_mb}}MB 只能作为辅助证据"
+    evidence: ["exit_code", "term_signal", "term_signal_reason", "max_mem_mb", "rusage_mem_mb"]
+    actions:
+      - cmd: "bhist -l <job_id>"
+        impact: "查终止事件与执行节点，确认是否有外部清理或节点故障"
+        requires_admin: false
+        reversible: false
+      - cmd: "bsub -q <queue> -m <exec_host> -Is \"dmesg -T | grep -i 'oom\\|killed process' | tail -5\""
+        impact: "在执行节点查系统 OOM killer 记录（机器未 closed、有权限时）"
+        requires_admin: false
+        reversible: false
+
+  - id: FAIL_WALLTIME
+    title: "超运行时限被杀"
+    severity: medium
+    when: "term_signal == 'TERM_RUNLIMIT'"
+    confidence: 0.95
+    summary: "超过 RUNLIMIT（队列/作业的运行时限）被终止——不是作业出错，是时间不够"
+    evidence: ["exit_code", "term_signal", "term_signal_reason", "cpu_time"]
+    actions:
+      - cmd: "bmod -W <hours> <job_id>"
+        impact: "加大该作业运行时限后重跑（仍 PEND/RUN 的作业适用）"
+        requires_admin: false
+        reversible: true
+      - cmd: "bswitch tmp_long <job_id>"
+        impact: "切到长时限队列（需有 tmp_long 组权限；参考 bqueues -l tmp_long 的 RUNLIMIT）"
+        requires_admin: false
+        reversible: true
+
+  - id: FAIL_CPU_LIMIT
+    title: "超 CPU 时限被杀（RUNLIMIT 之外的 CPULIMIT）"
+    severity: medium
+    # exit code 152 is SIGXCPU, whose usual cause is CPULIMIT rather than
+    # the wall-clock RUNLIMIT; kept after FAIL_WALLTIME so a TERM_RUNLIMIT
+    # job is still attributed to the wall-clock limit
+    when: "term_signal == 'TERM_CPULIMIT' or exit_code == '152'"
+    confidence: 0.85
+    summary: "CPU 使用超过 CPULIMIT（CPU 时间上限，与运行时长 RUNLIMIT 不是一回事）被终止；CPU TIME={{cpu_time}} 秒"
+    evidence: ["exit_code", "term_signal", "term_signal_reason", "cpu_time"]
+    actions:
+      - cmd: "bqueues -l <queue>"
+        impact: "确认该队列的 CPULIMIT；需要更长 CPU 时间时申请对应队列"
+        requires_admin: false
+        reversible: false
+
+  - id: FAIL_USER_CANCELLED
+    title: "用户/管理员主动终止（非故障）"
+    severity: low
+    when: "term_signal in ('TERM_OWNER', 'TERM_FORCE_OWNER', 'TERM_ADMIN', 'TERM_FORCE_ADMIN') or exit_code == '130'"
+    confidence: 0.95
+    summary: "由提交用户或管理员主动终止——不是故障，无需排查；若非本人操作需确认是否有他人/清理脚本在杀作业"
+    evidence: ["exit_code", "term_signal", "term_signal_reason"]
+    actions: []

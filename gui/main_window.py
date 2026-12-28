@@ -3,16 +3,12 @@
 # File Name   : main_window.py
 # Author      : liyanqing.1987
 # Created On  : 2026-08-24
-# Description : Unified MainWindow. Hosts an outer sidebar navigation with
-#               LSF/LICENSE/RUN/AI panels and a single merged menubar. Both
-#               `bmonitor` and `license_monitor` launchers start this program;
-#               the entry panel is chosen via --panel (lsf by default, license
-#               for license_monitor). All four panels are instantiated at
-#               startup so their menu actions exist; each panel still builds its
-#               own inner UI lazily via on_first_show
+# Description : Unified MainWindow hosting the LSF/LICENSE/RUN/AI panels in an
+#               outer sidebar; the entry panel is chosen by --panel
 ################################
 
 import os
+import re
 import sys
 import argparse
 import getpass
@@ -21,10 +17,8 @@ import socket
 from PyQt5.QtCore import QRectF, QSize, Qt, QPointF
 from PyQt5.QtGui import QIcon, QPainter, QColor, QPen, QPixmap, QBrush, QFont, QFontMetrics
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QListWidget, QListWidgetItem, QMainWindow, QStackedWidget, QWidget
-
 from common import common
 from common import common_pyqt5
-
 from gui.app_context import AppContext
 from gui.ai_panel import AiPanel
 from gui.run_panel import RunPanel
@@ -195,6 +189,17 @@ from gui.lsf_panel import LsfPanel
 from gui.license_panel import LicensePanel
 
 
+def jobid_arg(value):
+    """Accept '123' and '123[5]': the JOB page supports array element ids."""
+
+    text = str(value).strip()
+
+    if not re.fullmatch(r'\d+(\[\d+\])?', text):
+        raise argparse.ArgumentTypeError(f'invalid jobid: {value}')
+
+    return text
+
+
 def read_args():
     """
     Read unified entry arguments.
@@ -220,53 +225,15 @@ lsfMonitor — 统一 GUI 监控工具（LSF/License/批量运维/AI 助手）
                      同时填充 LSF-HOSTS 页
   --feature        → LICENSE 面板，FEATURE 页，自动填入并过滤
                      同时填充 EXPIRES/USAGE/CURVE 页
-  --feature --user → LICENSE 面板，USAGE 页
+  --feature --user → LICENSE 面板，FEATURE 页（-u 仍填充 USAGE 页）
   无参数           → LSF 面板，JOBS 页
 
 --panel 和 --tab 可手动指定，覆盖自动推断。
-
-使用示例：
-
-  # 查作业详情
-  bmonitor --jobid 12345
-
-  # 查某用户作业
-  bmonitor --user liyanqing
-
-  # 查主机负载
-  bmonitor --host n019-123-001
-
-  # 查 license feature
-  bmonitor --feature calibre
-
-  # feature + user 组合
-  bmonitor --feature calibre --user someone
-
-  # 手动指定面板和子页
-  bmonitor --panel lsf --tab HOSTS
-  bmonitor --panel license --tab CURVE --feature calibre
-
-  # 多值输入（-u/-H/-f 支持空格分隔多个值）
-  bmonitor --user alice bob          # 多用户
-  bmonitor --feature VCS Verdi       # 多 feature
-  bmonitor --host h1 h2 h3           # HOSTS 页全部填入；LOAD 页仅取第一个
-  bmonitor --panel lsf --tab HOSTS --host h1 h2 h3
-
-
-  # 暗黑模式
-  bmonitor -d
-  bmonitor --feature calibre -d
-
-相关命令：
-  bmonitor_cli     命令行查询工具（输出 JSON，供脚本/AI 使用）
-  bsample          LSF 数据采样
-  license_monitor  直接启动 LICENSE 面板
-  license_sample   License 数据采样
 """,
     )
     parser.add_argument('-p', '--panel', default='', help='指定启动面板：lsf/license/run/ai。不指定时自动推断。')
     parser.add_argument('-t', '--tab', default='', help='指定启动子页名称（如 JOB/JOBS/HOSTS/LOAD/FEATURE/USAGE 等）。不指定时自动推断。')
-    parser.add_argument('-j', '--jobid', type=int, default=0, help='LSF 作业 ID。自动切到 LSF JOB 页并查询。')
+    parser.add_argument('-j', '--jobid', type=jobid_arg, default=None, help='LSF 作业 ID（支持 123[5] 数组元素）。自动切到 LSF JOB 页并查询。')
     parser.add_argument('-u', '--user', nargs='+', default=[], help='用户名，空格分隔可多个。自动切到 LSF JOBS 页并加载，同时填充 USERS 和 LICENSE-USAGE 页。')
     parser.add_argument('-H', '--host', nargs='+', default=[], help='主机名，空格分隔可多个。HOSTS 页全部填入；LOAD 页仅取第一个（LOAD 只支持单 host）。')
     parser.add_argument('-f', '--feature', nargs='+', default=[], help='License feature 名称，空格分隔可多个。自动切到 LICENSE FEATURE 页并过滤，同时填充 EXPIRES/USAGE/CURVE 页。')
@@ -292,6 +259,7 @@ class MainWindow(QMainWindow):
         self.panels = {}
         install_path = os.environ.get('LSFMONITOR_INSTALL_PATH', '')
         self.context = AppContext(install_path, dark_mode=args.dark_mode)
+        self.context.show_panel = self.show_panel
 
         # QListWidget for outer nav (West QTabWidget rotates text 90°); each
         # panel keeps its own inner QTabWidget
@@ -311,7 +279,6 @@ class MainWindow(QMainWindow):
         _nav_width = _fm.horizontalAdvance(_longest_label) + 22 + 20 + 16 + 3 + 8
         self.nav_list.setFixedWidth(_nav_width)
         self.nav_list.setSpacing(0)
-        self.nav_list.setCurrentRow(0)
         self.nav_list.setMovement(QListWidget.Static)
         self.nav_list.setFocusPolicy(Qt.NoFocus)
 
@@ -338,7 +305,7 @@ class MainWindow(QMainWindow):
             placeholder = QWidget()
             self.stack.addWidget(placeholder)
 
-        # Shared menubar skeleton (File/Setup/Function/Help) + Exit anchor
+        # Shared menubar skeleton (File/Setup/Help) + Exit anchor
         self._shared_menus = None
         self._exit_action = None
         self.gen_menubar_skeleton()
@@ -370,7 +337,8 @@ class MainWindow(QMainWindow):
         self.nav_list.setCurrentRow(entry_idx)
 
         # setCurrentRow() only emits currentRowChanged when the row actually
-        # changes, so activate explicitly when the entry row was already set
+        # changes; on a fresh list every entry_idx is a change, so the
+        # explicit activation below is an idempotent safety net only
         if self.nav_list.currentRow() == entry_idx:
             self._activate_panel(entry_name)
 
@@ -473,6 +441,26 @@ class MainWindow(QMainWindow):
 
         return panel
 
+    def show_panel(self, name):
+        """Switch the outer sidebar to the named panel, creating it if needed.
+
+        Returns True when the panel exists. Panels reach this through
+        AppContext.show_panel, so no panel depends on the window hierarchy.
+        """
+        idx = next((i for i, (n, _l, _ic, _f) in enumerate(self._panel_meta) if n == name), None)
+
+        if idx is None:
+            return False
+
+        if self.nav_list.currentRow() == idx:
+            self._ensure_panel_created(name)
+            self._activate_panel(name)
+        else:
+            # setCurrentRow emits currentRowChanged -> _on_outer_panel_changed
+            self.nav_list.setCurrentRow(idx)
+
+        return True
+
     def _activate_panel(self, name):
         """Call on_first_show() on a panel once, the first time it is entered."""
         panel = self.panels.get(name)
@@ -481,7 +469,17 @@ class MainWindow(QMainWindow):
             return
 
         if not getattr(panel, '_panel_activated', False):
-            panel.on_first_show()
+            # Runs inside the currentRowChanged slot, where an unhandled
+            # exception aborts the whole process (same contract as the lazy
+            # tab builder in panel_base). A failed activation must roll back
+            # the marker so a later entry retries on_first_show.
+            try:
+                panel.on_first_show()
+            except Exception as error:  # noqa: BLE001
+                common.bprint(f'Failed on activating panel "{name}": {error}',
+                              date_format='%Y-%m-%d %H:%M:%S', level='Error')
+                return
+
             panel._panel_activated = True
 
     def _on_outer_panel_changed(self, row):

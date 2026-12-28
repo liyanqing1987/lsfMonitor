@@ -10,16 +10,18 @@
 import os
 import re
 import sys
+import time
 import signal
 import socket
 import getpass
+import logging
 import datetime
 import subprocess
 import ast as _ast
 import operator as _operator
 
 
-def bprint(message, color='', background_color='', display_method='', date_format='', level='', indent=0, end='\n', save_file='', save_file_method='a'):
+def bprint(message, color: 'int | str' = '', background_color: 'int | str' = '', display_method: 'int | str' = '', date_format='', level='', indent=0, end='\n', save_file='', save_file_method='a'):
     """
     Enhancement of "print" function.
 
@@ -318,14 +320,39 @@ def bprint(message, color='', background_color='', display_method='', date_forma
             return
 
 
+def _child_env():
+    """Return the environment for child commands with a stable C locale.
+
+    LSF output is parsed with English month/weekday patterns, so inheriting a
+    non-English LANG would silently break timestamp fields.
+    """
+    env = os.environ.copy()
+    env['LC_ALL'] = 'C'
+
+    return env
+
+
 def run_command(command, mystdin=subprocess.DEVNULL, mystdout=subprocess.PIPE, mystderr=subprocess.PIPE, timeout=None):
     """
     Run system command with subprocess.Popen, get returncode/stdout/stderr.
 
     stdin defaults to DEVNULL so interactive prompts (e.g. ssh host-key
     confirmation) get EOF immediately and exit instead of blocking forever.
+
+    The environment forces the C locale: LSF output is parsed with English
+    month/weekday patterns, so inheriting a non-English LANG would silently
+    break every timestamp field.
     """
-    SP = subprocess.Popen(command, shell=True, stdin=mystdin, stdout=mystdout, stderr=mystderr, start_new_session=True)
+    try:
+        SP = subprocess.Popen(command, shell=True, stdin=mystdin, stdout=mystdout, stderr=mystderr, start_new_session=True, env=_child_env())
+    except (OSError, ValueError) as error:
+        # fork/exec failure (EAGAIN, RLIMIT_NPROC, ENOENT) or a bad command
+        # string (embedded NUL -> ValueError) must not escape as an
+        # uncaught exception: callers run this from Qt slots, where an unhandled
+        # exception aborts the whole process. Return the same (rc, out, err)
+        # shape as the timeout path so existing callers degrade gracefully.
+        return 1, b'', f'Failed to start command: {error} ({command})'.encode()
+
     pgid = None
 
     try:
@@ -354,6 +381,64 @@ def run_command(command, mystdin=subprocess.DEVNULL, mystdout=subprocess.PIPE, m
         return 1, b'', f'Command timed out after {timeout}s: {command}'.encode()
 
     return SP.returncode, stdout, stderr
+
+
+def run_command_stream(command, on_exit=None):
+    """Run a command and yield decoded stdout lines without buffering it all.
+
+    run_command() materializes the entire output via communicate(), which is
+    fine for small commands but costs several GB of RAM for outputs like
+    "bjobs -u all -d -UF" on a large cluster. stderr is discarded because
+    streaming callers only parse stdout, and leaving that pipe unread would
+    block the child once its stderr buffer fills.
+
+    on_exit, when given, is called with the child's exit code after stdout is
+    exhausted. Without it the return code is unrecoverable, which is how a
+    failed "bjobs" previously looked identical to "no rows".
+    """
+    # Read bytes and split on b'\n' only: text mode's universal-newline
+    # translation would also split on a bare '\r', which the buffered path
+    # (decode_output(...).split('\n')) does not. errors='replace' matches
+    # decode_output() so invalid bytes decode identically on all paths
+    try:
+        process = subprocess.Popen(command, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, env=_child_env())
+    except (OSError, ValueError) as error:
+        # fork/exec failure must not escape as an uncaught exception: this runs
+        # from Qt slots (bjobs streaming), where an unhandled exception aborts
+        # the process. Report through on_exit(1) and end the stream empty.
+        bprint(f'Failed to start command: {error} ({command})',
+               date_format='%Y-%m-%d %H:%M:%S', level='Error')
+
+        if on_exit is not None:
+            on_exit(1)
+
+        return
+
+    ended_with_newline = True
+
+    try:
+        for raw_line in process.stdout:
+            ended_with_newline = raw_line.endswith(b'\n')
+            yield raw_line.decode('utf-8', 'replace').rstrip('\n')
+
+        # The buffered path splits on '\n', so a trailing newline produces a
+        # final empty element; keep that shape so streamed and buffered
+        # parsing produce identical results
+        if ended_with_newline:
+            yield ''
+    finally:
+        try:
+            process.stdout.close()
+        except Exception:
+            pass
+
+        try:
+            return_code = process.wait()
+        except Exception:
+            return_code = None
+
+        if on_exit is not None:
+            on_exit(return_code)
 
 
 def get_job_range_dic(job_list, range_size=100000):
@@ -447,9 +532,13 @@ except ImportError:
     HAS_PARAMIKO = False
 
 
-def ssh_client(host_name='', port=22, user_name=getpass.getuser(), password='', command='', reconnect=False, timeout=10):
+def ssh_client(host_name='', port=22, user_name=getpass.getuser(), password='', command='', reconnect=False, timeout=10, allow_password_prompt=False):
     """
     Ssh specified host, execute specified command, get stdout information (return stdout_list).
+
+    allow_password_prompt: prompt for a password on connect failure. Off by
+    default because GUI callers run on the Qt main thread and an interactive
+    prompt there freezes the whole window.
     """
     if not HAS_PARAMIKO:
         bprint('paramiko is not installed, ssh_client is unavailable.', level='Warning')
@@ -476,11 +565,11 @@ def ssh_client(host_name='', port=22, user_name=getpass.getuser(), password='', 
     except paramiko.SSHException as ssh_ex:
         bprint('Ssh connection error: ' + str(ssh_ex), level='Error')
     except socket.error as socket_error:
-        if not reconnect and sys.stdin.isatty():
+        if allow_password_prompt and not reconnect and sys.stdin.isatty():
             bprint('Ssh fail.', level='Warning')
 
             password = getpass.getpass('            Please input password:')
-            stdout_list = ssh_client(host_name=host_name, port=port, user_name=user_name, password=password, command=command, reconnect=True)
+            stdout_list = ssh_client(host_name=host_name, port=port, user_name=user_name, password=password, command=command, reconnect=True, timeout=timeout, allow_password_prompt=allow_password_prompt)
         else:
             bprint('Socket error: ' + str(socket_error), level='Error')
     except Exception as error:
@@ -706,3 +795,143 @@ def match_exact_or_fuzzy(keywords, items):
                     matched_items.append(item)
 
     return matched_items
+
+
+def get_logger(save_log=False, log_path='log', name='root', level=logging.DEBUG):
+    # Same-name loggers are reused; handlers are added only once
+    logger = logging.getLogger(name)
+    logger.setLevel(level)
+    logger.propagate = False
+
+    # Console handler mirrors the logger level
+    if not logger.handlers:
+        ch = logging.StreamHandler()
+        ch.setLevel(level)
+        ch.setFormatter(CustomPrintFormatter())
+        logger.addHandler(ch)
+
+        if save_log:
+            file_handler = logging.FileHandler(log_path)
+            file_handler.setLevel(level=logging.INFO)
+            file_handler.setFormatter(CustomFileFormatter())
+            logger.addHandler(file_handler)
+
+    return logger
+
+
+def timer(func):
+    """
+    timer for timing function
+    """
+    def timer_wrapper(*args, **kwargs):
+        time_start = time.time()
+        result = func(*args, **kwargs)
+        time_end = time.time()
+        time_cost = time_end - time_start
+
+        print('%s cost time: %.2f s' % (func.__name__, time_cost))
+        return result
+
+    return timer_wrapper
+
+
+def memory_unit_to_gb(orig_data, unit='MB'):
+    """
+    converte storage unit from TB,GB,MB,KB,B to GB
+    """
+    unit = unit.upper()
+
+    if unit == 'TB':
+        out_data = orig_data * 1024
+    elif unit == 'GB':
+        out_data = orig_data
+    elif unit == 'MB':
+        out_data = orig_data / 1024
+    elif unit == 'KB':
+        out_data = (orig_data / (1024 * 1024))
+    elif unit == 'B':
+        out_data = (orig_data / (1024 * 1024 * 1024))
+    else:
+        out_data = (orig_data / (1024 * 1024 * 1024))
+
+    return out_data
+
+
+def memory_unit_from_gb_other(orig_data, unit='MB'):
+    """
+    converte storage unit from GB to TB,GB,MB,KB,B to GB
+    """
+    unit = unit.upper()
+
+    if unit == 'TB':
+        out_data = orig_data / 1024
+    elif unit == 'GB':
+        out_data = orig_data
+    elif unit == 'MB':
+        out_data = int(orig_data * 1024)
+    elif unit == 'KB':
+        out_data = int(orig_data * 1024 * 1024)
+    elif unit == 'B':
+        out_data = int(orig_data * 1024 * 1024 * 1024)
+    else:
+        out_data = int(orig_data * 1024 * 1024 * 1024)
+
+    return out_data
+
+
+class CustomPrintFormatter(logging.Formatter):
+    # logging color setting
+    grey = "\x1b[38;20m"
+    bold_grey = "\x1b[38;1m"
+    green = "\x1b[32;20m"
+    bold_green = "\x1b[32;1m"
+    yellow = "\x1b[33;20m"
+    bold_yellow = "\x1b[33;1m"
+    red = "\x1b[31;20m"
+    bold_red = "\x1b[31;1m"
+    purple = "\x1b[35;20m"
+    bold_purple = "\x1b[35;1m"
+    reset = "\x1b[0m"
+    error_format = '[%(asctime)s] *Error*: %(message)s'
+    warning_format = '[%(asctime)s] *Warning*: %(message)s'
+    info_format = '[%(asctime)s] *Info*: %(message)s'
+    format = '[%(asctime)s]%(message)s'
+
+    FORMATS = {
+        logging.DEBUG: purple + format + reset,
+        logging.INFO: green + info_format + reset,
+        logging.WARNING: yellow + warning_format + reset,
+        logging.ERROR: red + error_format + reset,
+        logging.CRITICAL: grey + format + reset,
+    }
+
+    def __init__(self):
+        super().__init__(datefmt='%Y-%m-%d %H:%M:%S')
+
+    def format(self, record):
+        log_fmt = self.FORMATS.get(record.levelno)
+        formatter = logging.Formatter(fmt=log_fmt, datefmt=self.datefmt)
+        return formatter.format(record)
+
+
+class CustomFileFormatter(logging.Formatter):
+    error_format = '[%(asctime)s] *Error*: %(message)s'
+    warning_format = '[%(asctime)s] *Warning*: %(message)s'
+    info_format = '[%(asctime)s] *Info*: %(message)s'
+    format = '[%(asctime)s]%(message)s'
+
+    FORMATS = {
+        logging.DEBUG: format,
+        logging.INFO: info_format,
+        logging.WARNING: warning_format,
+        logging.ERROR: error_format,
+        logging.CRITICAL: format,
+    }
+
+    def __init__(self):
+        super().__init__(datefmt='%Y-%m-%d %H:%M:%S')
+
+    def format(self, record):
+        log_fmt = self.FORMATS.get(record.levelno)
+        formatter = logging.Formatter(fmt=log_fmt, datefmt=self.datefmt)
+        return formatter.format(record)

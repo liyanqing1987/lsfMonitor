@@ -115,6 +115,7 @@ class ESDB:
         :return: 成功或失败
         """
         ret = True
+
         try:
             self.ep_client.to_es(df, dbname, use_index=True, _op_type='create', show_progress=False, refresh='true', **kwargs)
         except ConnectionError:
@@ -134,6 +135,7 @@ class ESDB:
         :return: 成功或失败
         """
         ret = True
+
         try:
             self.ep_client.to_es(df, dbname, use_index=True, _op_type='update', show_progress=False, refresh='true', **kwargs)
         except Exception as e:
@@ -150,6 +152,7 @@ class ESDB:
         :return: 成功或失败
         """
         ret = True
+
         try:
             self.ep_client.to_es(df, dbname, use_index=True, _op_type='delete', show_progress=False, refresh='true', **kwargs)
         except Exception as e:
@@ -172,13 +175,16 @@ class ESDB:
             return ud
 
         index = []
+
         for i in df1.index.to_list():
             row1 = df1.loc[i]
             row2 = df2.loc[i]
             d1 = row1.to_json()
             d2 = row2.to_json()
+
             if d1 != d2:
                 index.append(i)
+
         return df2.loc[index]
 
     def compare_data(self, df_pre, df_new):

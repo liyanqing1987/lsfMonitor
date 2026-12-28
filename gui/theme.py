@@ -7,123 +7,8 @@
 #               Fluent Design layout conventions, with a Tailwind-derived
 #               palette (same palette as PMP)
 ################################
-from PyQt5.QtCore import Qt, QPointF
-from PyQt5.QtGui import QIcon, QPainter, QColor, QPen, QPixmap
+
 import os as _os
-
-
-def make_action_icon(draw_fn, size=16, color='#8C8C8C'):
-    """Build a QIcon by calling draw_fn(QPainter, size_float, QColor) on a transparent pm.
-
-    Used for menu-item icons so they share a consistent muted-gray color and
-    don't depend on external bitmap assets.
-    """
-    pm = QPixmap(size, size)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    draw_fn(p, float(size), QColor(color))
-    p.end()
-    return QIcon(pm)
-
-
-def draw_setup_icon(p, s, c):
-    """Gear/cog symbol for Setup menu items — simplified for clarity at 16px."""
-    import math
-    pen = QPen(c)
-    pen.setWidthF(max(1.0, s * 0.09))
-    pen.setCapStyle(Qt.RoundCap)
-    pen.setJoinStyle(Qt.RoundJoin)
-    p.setPen(pen)
-    p.setBrush(Qt.NoBrush)
-    cx, cy = s * 0.5, s * 0.5
-    r_ring = s * 0.26
-    # Outer ring
-    p.drawEllipse(QPointF(cx, cy), r_ring, r_ring)
-    # 6 rectangular teeth sticking out from the ring
-    tooth_w = s * 0.10
-    tooth_l = s * 0.10
-
-    for i in range(6):
-        a = i * math.pi / 3  # 60° apart
-        dx, dy = math.cos(a), math.sin(a)
-        # Outer tip of tooth
-        x1 = cx + dx * (r_ring + tooth_l)
-        y1 = cy + dy * (r_ring + tooth_l)
-        # Base on the ring (a tiny bit inside to meet the stroke cleanly)
-        x0 = cx + dx * (r_ring - pen.widthF() * 0.3)
-        y0 = cy + dy * (r_ring - pen.widthF() * 0.3)
-        # Perpendicular for tooth width
-        px, py = -dy, dx
-        p.drawLine(QPointF(x0 - px * tooth_w * 0.5, y0 - py * tooth_w * 0.5),
-                   QPointF(x1 - px * tooth_w * 0.5, y1 - py * tooth_w * 0.5))
-        p.drawLine(QPointF(x0 + px * tooth_w * 0.5, y0 + py * tooth_w * 0.5),
-                   QPointF(x1 + px * tooth_w * 0.5, y1 + py * tooth_w * 0.5))
-        p.drawLine(QPointF(x1 - px * tooth_w * 0.5, y1 - py * tooth_w * 0.5),
-                   QPointF(x1 + px * tooth_w * 0.5, y1 + py * tooth_w * 0.5))
-
-    # Center hole (filled dot)
-    p.setBrush(c)
-    p.setPen(Qt.NoPen)
-    p.drawEllipse(QPointF(cx, cy), s * 0.075, s * 0.075)
-
-
-def draw_debug_icon(p, s, c):
-    """Bug/beetle symbol for Debug — simplified for 16px: no legs, bold body."""
-    pen = QPen(c)
-    pen.setWidthF(max(1.0, s * 0.10))
-    pen.setCapStyle(Qt.RoundCap)
-    pen.setJoinStyle(Qt.RoundJoin)
-    p.setPen(pen)
-    p.setBrush(Qt.NoBrush)
-    cx, cy = s * 0.5, s * 0.58
-    r = s * 0.28
-    # Body (filled ellipse — cleaner at small sizes)
-    p.setBrush(c)
-    p.drawEllipse(QPointF(cx, cy), r, r * 0.82)
-    # Center highlight line on body (white line for the wing seam, on top)
-    p.setBrush(Qt.NoBrush)
-    hl_pen = QPen(QColor('#FFFFFF'))
-    hl_pen.setWidthF(max(1.0, s * 0.07))
-    hl_pen.setCapStyle(Qt.RoundCap)
-    p.setPen(hl_pen)
-    p.drawLine(QPointF(cx, cy - r * 0.55), QPointF(cx, cy + r * 0.65))
-    # Head (small filled circle on top)
-    p.setBrush(c)
-    p.setPen(Qt.NoPen)
-    head_r = s * 0.10
-    head_cy = cy - r - head_r * 0.2
-    p.drawEllipse(QPointF(cx, head_cy), head_r, head_r)
-    # Antennae (two short strokes angled up/out)
-    p.setBrush(Qt.NoBrush)
-    p.setPen(pen)
-    ant_y0 = head_cy - head_r * 0.3
-    p.drawLine(QPointF(cx, ant_y0), QPointF(cx - s * 0.14, ant_y0 - s * 0.18))
-    p.drawLine(QPointF(cx, ant_y0), QPointF(cx + s * 0.14, ant_y0 - s * 0.18))
-
-
-SETUP_ICON_CACHE = {}
-DEBUG_ICON_CACHE = {}
-
-
-def setup_icon(color='#8C8C8C', size=16):
-    """Return a cached gear QIcon for Setup menu actions."""
-    key = (color, size)
-
-    if key not in SETUP_ICON_CACHE:
-        SETUP_ICON_CACHE[key] = make_action_icon(draw_setup_icon, size=size, color=color)
-
-    return SETUP_ICON_CACHE[key]
-
-
-def debug_icon(color='#8C8C8C', size=16):
-    """Return a cached bug QIcon for Debug menu actions."""
-    key = (color, size)
-
-    if key not in DEBUG_ICON_CACHE:
-        DEBUG_ICON_CACHE[key] = make_action_icon(draw_debug_icon, size=size, color=color)
-
-    return DEBUG_ICON_CACHE[key]
 
 
 # ============================================================================
@@ -234,7 +119,6 @@ CHART_IDLE_COLOR = PRIMARY             # idle_factor curve = brand blue
 CHART_UT_COLOR = '#2563EB'          # utilization = brand blue
 CHART_RUN_COLOR = STATUS_RUN         # RUN jobs count = green
 CHART_PEND_COLOR = '#F59E0B'          # PEND jobs count = amber-500 (warn)
-CHART_EXIT_COLOR = STATUS_EXIT        # EXIT / over-rusage = red
 
 # Chart line widths — single source of truth so all curves stay consistent
 # Detail mode (dense sample points, e.g. per-minute ut) uses a thinner line
@@ -618,9 +502,11 @@ QTableWidget {{
     selection-color: {TEXT_PRIMARY};
     outline: none;
 }}
+/* Keep this rule border-free: a ::item border makes Qt draw items itself and
+   discard QTableWidgetItem.setBackground(). Status highlighting therefore uses
+   setForeground (text color); row rules come from gridline-color + setShowGrid. */
 QTableWidget::item {{
     padding: 4px 8px;
-    border-bottom: 1px solid {BORDER};
 }}
 QTableWidget::item:hover {{
     background-color: {BG_TABLE_HOVER};

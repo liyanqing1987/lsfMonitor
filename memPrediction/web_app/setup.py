@@ -1,6 +1,7 @@
-# ruff: noqa
 import argparse
+import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -10,7 +11,6 @@ import threading
 import time
 
 import requests
-from elasticsearch_dsl import Search, A
 
 sys.path.append(str(os.environ['MEM_PREDICTION_INSTALL_PATH']))
 from common.common import get_logger
@@ -70,6 +70,7 @@ def setup_db(es: str) -> int:
             sys.exit(1)
 
         setup_script = f"""
+
 #!/bin/bash
 cp -rf {es} {web_app_path}/
 tar -xzf {web_app_path}/elasticsearch-{version}-linux-x86_64.tar.gz
@@ -79,8 +80,8 @@ tar -xzf {web_app_path}/elasticsearch-{version}-linux-x86_64.tar.gz
     else:
         setup_script = f"""
 #!/bin/bash
-DOWNLOAD_URL="https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-${version}-linux-x86_64.tar.gz"
-curl -L -O $DOWNLOAD_URL
+DOWNLOAD_URL="https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-{version}-linux-x86_64.tar.gz"
+curl -L -o {web_app_path}/elasticsearch-{version}-linux-x86_64.tar.gz "$DOWNLOAD_URL"
 tar -xzf {web_app_path}/elasticsearch-{version}-linux-x86_64.tar.gz
 {web_app_path}/elasticsearch-{version}/bin/elasticsearch -E http.port={port}
 """
@@ -97,6 +98,7 @@ tar -xzf {web_app_path}/elasticsearch-{version}-linux-x86_64.tar.gz
 
             try:
                 response = requests.get(f'https://127.0.0.1:{port}', verify=False)
+
                 if response.status_code == 401:
                     logger.info('Elasticsearch has started successfully.')
                     break
@@ -119,39 +121,58 @@ def setup_db_yaml(port: int = 9200):
     user = 'elastic'
 
     logger.info('Reset Password for Elastic Search')
-    setup_script = f"""
+    reset_script = f"""
+
 #!/bin/bash
-cd {web_app_path}
 {web_app_path}/elasticsearch-{version}/bin/elasticsearch-reset-password -u {user}
-bash {web_app_path}/conf/create_es_template.sh
 """
-    process = subprocess.Popen(setup_script, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
+    process = subprocess.Popen(reset_script, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
     output, errors = process.communicate(input='y\n'.encode())
     logger.info('Reset Password')
     logger.error(f'{errors.decode()}')
     logger.info(f'{output.decode()}')
 
-    password = ((output.decode()).split('\n')[-2]).split()[-1]
+    password_match = re.search(r'New password:\s*(\S+)', output.decode())
+
+    if process.returncode != 0 or not password_match:
+        logger.error('Failed to reset the Elasticsearch password.')
+        sys.exit(1)
+
+    password = password_match.group(1)
     url = f'https://127.0.0.1:{port}'
     ca_cert = os.path.join(web_app_path, f'elasticsearch-{version}/config/certs/http_ca.crt')
-    config = {'USER': user, 'PASS': password, 'CERT': ca_cert, 'ESURL': url}
-    config_files = [
-        os.path.join(str(os.environ['MEM_PREDICTION_INSTALL_PATH']), 'config/web_app.yaml'),
-        os.path.join(str(os.environ['MEM_PREDICTION_INSTALL_PATH']), 'web_app/conf/create_es_template.sh')
-    ]
+    config = {'ESURL': url, 'ES_USER': user, 'ES_PASS': password, 'ES_CERT': ca_cert}
+    config_file = os.path.join(str(os.environ['MEM_PREDICTION_INSTALL_PATH']), 'config/web_app.yaml')
 
     logger.info('Rewrite configuration.')
 
-    for config_file in config_files:
-        with open(config_file, 'r') as file:
-            content = file.read()
+    with open(config_file, 'r') as file:
+        content = file.read()
 
-        for key, value in config.items():
-            placeholder = f"{{{key}}}"
-            content = content.replace(placeholder, value)
+    # Replace both {KEY} placeholders (first run) and existing values (rerun)
+    for key, value in config.items():
+        content = re.sub(rf'^([ \t]*{key}:[ \t]*)[^\n]*$',
+                         lambda match: match.group(1) + json.dumps(value), content, flags=re.M)
 
-        with open(config_file, 'w') as file:
-            file.write(content)
+    with open(config_file, 'w') as file:
+        file.write(content)
+
+    logger.info('Create Elasticsearch index templates.')
+    template_env = dict(os.environ)
+    template_env.update({'ESURL': url, 'ES_USER': user, 'ES_PASS': password, 'ES_CERT': ca_cert})
+    process = subprocess.Popen(['bash', 'create_es_template.sh'], cwd=os.path.join(web_app_path, 'conf'),
+                               env=template_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    try:
+        output, errors = process.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        logger.error('Timed out while creating Elasticsearch index templates.')
+        sys.exit(1)
+
+    if process.returncode != 0:
+        logger.error(f'Failed to create Elasticsearch index templates: {errors.decode()}')
+        sys.exit(1)
 
     logger.info('Rewrite configuration done.')
 
@@ -189,9 +210,16 @@ def setup_flask():
 
 def setup_frontend(node: str = ''):
     logger.info('Starting the frontend Flask server ...')
+
     if node and os.path.exists(node):
-        shutil.copytree(node, os.path.join(web_app_path, os.path.basename(node)))
+        node = os.path.normpath(node)
+        destination = os.path.join(web_app_path, os.path.basename(node))
+
+        if os.path.abspath(node) != os.path.abspath(destination):
+            shutil.copytree(node, destination, dirs_exist_ok=True)
+
         setup_script = f"""
+
 #!/bin/bash
 cd {web_app_path}/frontend/
 npm run build
@@ -205,7 +233,12 @@ npm install --legacy-peer-deps
 npm run build
 npm run preview
 """
-    os.system(setup_script)
+
+    result = subprocess.run(setup_script, shell=True)
+
+    if result.returncode != 0:
+        logger.error(f'Frontend build failed with exit code {result.returncode}.')
+        sys.exit(1)
 
 
 def data_collect():

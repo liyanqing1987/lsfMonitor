@@ -9,22 +9,24 @@
 import os
 import re
 import sys
+import json
 import argparse
+import contextlib
 import shlex
 import subprocess
-
 from PyQt5.QtWidgets import QApplication, QMainWindow, QTabWidget, QFrame, QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QAction, qApp, QMessageBox
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QTimer
 
 sys.path.insert(0, str(os.environ['LSFMONITOR_INSTALL_PATH']))
 from common import common
 from common import common_lsf
+from common import common_process_render
 from common import common_pyqt5
 
 os.environ['PYTHONUNBUFFERED'] = '1'
 
 
-def read_args():
+def read_args(argv=None):
     """
     Read in arguments.
     """
@@ -39,14 +41,168 @@ def read_args():
     parser.add_argument('-p', '--pid',
                         default='',
                         help='指定要追踪的本地 pid（在本地查看进程树）')
+    output_group = parser.add_mutually_exclusive_group()
+    output_group.add_argument('--json', action='store_true', default=False,
+                              help='不启动 GUI，输出一次进程快照 JSON 后退出（供 AI 等脚本调用）')
+    output_group.add_argument('--text', action='store_true', default=False,
+                              help='不启动 GUI，输出一次进程快照文本后退出（供 AI 等脚本调用）')
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if (not args.job) and (not args.pid):
         common.bprint('"--job" or "--pid" must be specified.', level='Error')
         sys.exit(1)
 
-    return args.job, args.pid
+    output_format = 'json' if args.json else ('text' if args.text else '')
+
+    return args.job, args.pid, output_format
+
+
+class ProcessTraceError(Exception):
+    """Process data could not be collected (job missing/not RUN, no pid, ...)."""
+
+
+def resolve_pid_list(job='', pid=''):
+    """Resolve the pid list to trace. Returns (job_dic, pid_list)."""
+    if job:
+        command = 'bjobs -UF ' + shlex.quote(str(job))
+        job_dic = common_lsf.get_lsf_bjobs_uf_info(command)
+
+        if job not in job_dic:
+            raise ProcessTraceError(f'Job "{job}" is not found.')
+
+        if job_dic[job]['status'] != 'RUN':
+            raise ProcessTraceError(f'Job "{job}" is not running, cannot get process status.')
+
+        if not job_dic[job]['pids']:
+            raise ProcessTraceError(f'Not find PIDs information for job "{job}".')
+
+        return job_dic, job_dic[job]['pids']
+
+    pid_list = []
+    command = 'pstree -p ' + shlex.quote(str(pid))
+    (return_code, stdout, stderr) = common.run_command(command)
+
+    for line in common_lsf.decode_output(stdout).split('\n'):
+        line = line.strip()
+        tmp_pid_list = re.findall(r'\((\d+)\)', line)
+
+        if tmp_pid_list:
+            pid_list.extend(tmp_pid_list)
+
+    if not pid_list:
+        raise ProcessTraceError('No valid pid was found.')
+
+    return {}, pid_list
+
+
+def build_bsub_command(job, job_dic):
+    """Build the interactive bsub command reaching the job's first exec host.
+
+    Returns (command, warning). command is empty when the host cannot be used.
+    """
+    bsub_command = 'bsub -Is '
+    queue = job_dic[job]['queue']
+    started_on = job_dic[job]['started_on']
+    warning = ''
+
+    if queue:
+        bsub_command += ' -q ' + str(queue)
+
+    if started_on:
+        first_started_on_host = started_on.split()[0]
+        bhosts_dic = common_lsf.get_bhosts_info('bhosts ' + str(first_started_on_host))
+
+        if ('HOST_NAME' in bhosts_dic) and (first_started_on_host in bhosts_dic['HOST_NAME']):
+            host_status = bhosts_dic['STATUS'][0]
+
+            if host_status != 'ok':
+                warning = f'Host "{first_started_on_host}" is {host_status} status, cannot submit job on it.'
+
+                return '', warning
+
+        bsub_command += ' -m ' + str(first_started_on_host)
+
+    return bsub_command, ''
+
+
+def collect_process_info(job, pid, job_dic, pid_list):
+    """Run ps (locally or through bsub) and return (process_dic, trace_error, level)."""
+    process_dic = {
+                   'user': [],
+                   'pid': [],
+                   'cpu': [],
+                   'mem': [],
+                   'stat': [],
+                   'started': [],
+                   'command': [],
+                  }
+    trace_error = ''
+    trace_error_level = 'Warning'
+
+    command = 'ps -o ruser=userForLongName -o pid,%cpu,%mem,stat,start,command -p ' + ','.join(pid_list)
+
+    if job:
+        bsub_command, warning = build_bsub_command(job, job_dic)
+
+        if bsub_command:
+            command = str(bsub_command) + " '" + str(command) + "'"
+        else:
+            trace_error = 'Cannot build bsub command to reach the execution host (host not ok or no queue). Trace aborted.'
+            trace_error_level = 'Error'
+
+            return process_dic, trace_error, trace_error_level
+
+    (return_code, stdout, stderr) = common.run_command(command)
+
+    # ps -p returns non-zero (and "PID ... not found" on stderr) when none of
+    # the PIDs exist on the host the interactive bsub landed on — e.g. a
+    # multi-host job whose PIDs live on a different execution host
+    if return_code != 0 and stderr:
+        stderr_text = common_lsf.decode_output(stderr).strip()
+
+        if stderr_text:
+            trace_error = f'ps on execution host failed: {stderr_text}'
+    elif not common_lsf.decode_output(stdout).strip():
+        trace_error = 'No process found for the given PIDs on the execution host (PIDs may be on a different host for multi-host jobs, or bsub to the host was rejected).'
+
+    for line in common_lsf.decode_output(stdout).split('\n'):
+        line = line.strip()
+        my_match = re.match(r'^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+([a-zA-Z]{3}\s+\d{1,2}|\d{2}:\d{2}:\d{2})\s(.+)$', line)
+
+        if my_match:
+            process_dic['user'].append(my_match.group(1))
+            process_dic['pid'].append(my_match.group(2))
+            process_dic['cpu'].append(my_match.group(3))
+            process_dic['mem'].append(my_match.group(4))
+            process_dic['stat'].append(my_match.group(5))
+            process_dic['started'].append(my_match.group(6))
+            process_dic['command'].append(my_match.group(7))
+
+    return process_dic, trace_error, trace_error_level
+
+
+def trace_once(job='', pid=''):
+    """Collect one process snapshot. Returns a JSON-serializable dict."""
+    try:
+        (job_dic, pid_list) = resolve_pid_list(job, pid)
+    except ProcessTraceError as error:
+        return {'ok': False, 'job': job, 'pid': pid, 'processes': [], 'error': str(error)}
+
+    (process_dic, trace_error, _level) = collect_process_info(job, pid, job_dic, pid_list)
+
+    processes = []
+
+    for i in range(len(process_dic['pid'])):
+        processes.append({key: process_dic[key][i] for key in
+                          ('user', 'pid', 'cpu', 'mem', 'stat', 'started', 'command')})
+
+    return {'ok': bool(processes) or not trace_error, 'job': job, 'pid': pid, 'processes': processes, 'error': trace_error}
+
+
+def format_trace_text(snapshot):
+    """Render a trace snapshot as plain text (one line per process, TAB-separated)."""
+    return '\n'.join(common_process_render.format_process_lines(snapshot))
 
 
 class ProcessTracer(QMainWindow):
@@ -57,6 +213,8 @@ class ProcessTracer(QMainWindow):
         # Populated by get_process_info when bsub/ps fails so gen_main_table can
         # show a warning dialog instead of a silently empty table
         self.trace_error = ''
+        # Detached xterm/strace children, reaped by the refresh timer
+        self.trace_processes = []
 
         self.preprocess()
         self.init_ui()
@@ -65,137 +223,26 @@ class ProcessTracer(QMainWindow):
         self.job_dic = {}
         self.pid_list = []
 
-        if self.job:
-            (self.job_dic, self.pid_list) = self.check_job(self.job)
-        elif self.pid:
-            self.pid_list = self.check_pid(self.pid)
-
-    def check_job(self, job):
-        command = 'bjobs -UF ' + shlex.quote(str(job))
-        job_dic = common_lsf.get_lsf_bjobs_uf_info(command)
-
-        if job not in job_dic:
-            common.bprint(f'Job "{job}" is not found.', level='Error')
+        try:
+            (self.job_dic, self.pid_list) = resolve_pid_list(self.job, self.pid)
+        except ProcessTraceError as error:
+            common.bprint(str(error), level='Error')
             sys.exit(1)
-
-        if job_dic[job]['status'] != 'RUN':
-            common.bprint(f'Job "{job}" is not running, cannot get process status.', level='Error')
-            sys.exit(1)
-        else:
-            if not job_dic[job]['pids']:
-                common.bprint(f'Not find PIDs information for job "{job}".', level='Error')
-                sys.exit(1)
-
-        return job_dic, job_dic[job]['pids']
-
-    def check_pid(self, pid):
-        pid_list = []
-        command = 'pstree -p ' + shlex.quote(str(pid))
-
-        (return_code, stdout, stderr) = common.run_command(command)
-
-        for line in str(stdout, 'utf-8').split('\n'):
-            line = line.strip()
-
-            tmp_pid_list = re.findall(r'\((\d+)\)', line)
-
-            if tmp_pid_list:
-                pid_list.extend(tmp_pid_list)
-
-        if not pid_list:
-            common.bprint('No valid pid was found.', level='Error')
-            sys.exit(1)
-
-        return pid_list
 
     def get_process_info(self):
-        process_dic = {
-                       'user': [],
-                       'pid': [],
-                       'cpu': [],
-                       'mem': [],
-                       'stat': [],
-                       'started': [],
-                       'command': [],
-                      }
+        (process_dic, self.trace_error, trace_error_level) = collect_process_info(
+            self.job, self.pid, self.job_dic, self.pid_list)
 
-        command = 'ps -o ruser=userForLongName -o pid,%cpu,%mem,stat,start,command -p ' + ','.join(self.pid_list)
-
-        if self.job:
-            bsub_command = self.get_bsub_command()
-
-            if bsub_command:
-                command = str(bsub_command) + " '" + str(command) + "'"
-            else:
-                # get_bsub_command already printed why (host not ok / no queue)
-                # Fail loudly instead of silently returning an empty table so
-                # the user sees why Trace produced nothing
-                self.trace_error = 'Cannot build bsub command to reach the execution host (host not ok or no queue). Trace aborted.'
-                common.bprint(self.trace_error, level='Error')
-
-                return process_dic
-
-        (return_code, stdout, stderr) = common.run_command(command)
-
-        # ps -p returns non-zero (and "PID ... not found" on stderr) when none
-        # of the PIDs exist on the host the interactive bsub landed on — e.g. a
-        # multi-host job whose PIDs live on a different execution host than the
-        # first one we submitted to. Surface that instead of an empty table
-        if return_code != 0 and stderr:
-            stderr_text = str(stderr, 'utf-8').strip()
-
-            if stderr_text:
-                self.trace_error = f'ps on execution host failed: {stderr_text}'
-                common.bprint(self.trace_error, level='Warning')
-        elif not str(stdout, 'utf-8').strip():
-            self.trace_error = 'No process found for the given PIDs on the execution host (PIDs may be on a different host for multi-host jobs, or bsub to the host was rejected).'
-            common.bprint(self.trace_error, level='Warning')
-
-        for line in str(stdout, 'utf-8').split('\n'):
-            line = line.strip()
-
-            my_match = re.match(r'^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+([a-zA-Z]{3}\s+\d{1,2}|\d{2}:\d{2}:\d{2})\s(.+)$', line)
-
-            if my_match:
-                user = my_match.group(1)
-                pid = my_match.group(2)
-                cpu = my_match.group(3)
-                mem = my_match.group(4)
-                stat = my_match.group(5)
-                started = my_match.group(6)
-                command = my_match.group(7)
-
-                process_dic['user'].append(user)
-                process_dic['pid'].append(pid)
-                process_dic['cpu'].append(cpu)
-                process_dic['mem'].append(mem)
-                process_dic['stat'].append(stat)
-                process_dic['started'].append(started)
-                process_dic['command'].append(command)
+        if self.trace_error:
+            common.bprint(self.trace_error, level=trace_error_level)
 
         return process_dic
 
     def get_bsub_command(self):
-        bsub_command = 'bsub -Is '
-        queue = self.job_dic[self.job]['queue']
-        started_on = self.job_dic[self.job]['started_on']
+        (bsub_command, warning) = build_bsub_command(self.job, self.job_dic)
 
-        if queue:
-            bsub_command = str(bsub_command) + ' -q ' + str(queue)
-
-        if started_on:
-            started_on_list = started_on.split()
-            first_started_on_host = started_on_list[0]
-            bhosts_dic = common_lsf.get_bhosts_info('bhosts ' + str(first_started_on_host))
-
-            if ('HOST_NAME' in bhosts_dic) and (first_started_on_host in bhosts_dic['HOST_NAME']):
-                host_status = bhosts_dic['STATUS'][0]
-
-                if host_status != 'ok':
-                    common.bprint(f'Host "{first_started_on_host}" is {host_status} status, cannot submit job on it.', level='Warning')
-                    return ''
-
-            bsub_command = str(bsub_command) + ' -m ' + str(first_started_on_host)
+        if warning:
+            common.bprint(warning, level='Warning')
 
         return bsub_command
 
@@ -233,6 +280,7 @@ class ProcessTracer(QMainWindow):
         fresh_action = QAction('Refresh', self)
         fresh_action.triggered.connect(self.gen_main_table)
         self.periodic_fresh_timer = QTimer(self)
+        self.periodic_fresh_timer.timeout.connect(self.gen_main_table)
         periodic_fresh_action = QAction('Periodic Fresh (1 min)', self, checkable=True)
         periodic_fresh_action.triggered.connect(self.periodic_fresh)
 
@@ -250,8 +298,9 @@ class ProcessTracer(QMainWindow):
         """
         Fresh the GUI every 60 seconds.
         """
+        # Connect once: re-connecting on every check with Qt.UniqueConnection
+        # raises TypeError (not unique) and aborts the whole process.
         if state:
-            self.periodic_fresh_timer.timeout.connect(self.gen_main_table, Qt.UniqueConnection)
             self.periodic_fresh_timer.start(60000)
         else:
             self.periodic_fresh_timer.stop()
@@ -277,6 +326,7 @@ class ProcessTracer(QMainWindow):
         self.gen_main_table()
 
     def gen_main_table(self):
+        self.trace_processes = [process for process in self.trace_processes if process.poll() is None]
         self.main_table.setShowGrid(True)
         self.main_table.setColumnCount(0)
         self.main_table.setColumnCount(7)
@@ -329,14 +379,29 @@ class ProcessTracer(QMainWindow):
                     else:
                         return
 
-                subprocess.run(command, shell=True)
+                self.trace_processes.append(
+                    subprocess.Popen(command, shell=True, start_new_session=True))
 
 
 ################
 # Main Process #
 ################
 def main():
-    (job, pid) = read_args()
+    (job, pid, output_format) = read_args()
+
+    if output_format:
+        if output_format == 'json':
+            # Keep stdout pure JSON: any upstream bprint warning goes to stderr
+            with contextlib.redirect_stdout(sys.stderr):
+                snapshot = trace_once(job, pid)
+
+            print(json.dumps(snapshot, ensure_ascii=False))
+        else:
+            snapshot = trace_once(job, pid)
+            print(format_trace_text(snapshot))
+
+        sys.exit(0 if snapshot['ok'] else 1)
+
     app = QApplication(sys.argv)
     my_process_tracer = ProcessTracer(job, pid)
     my_process_tracer.show()

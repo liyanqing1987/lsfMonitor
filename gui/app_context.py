@@ -2,10 +2,14 @@
 ################################
 # File Name   : app_context.py
 # Author      : liyanqing.1987
-# Created On : 2026-08-24
+# Created On  : 2026-08-24
 # Description : AppContext holds shared state across panels so they can access
 #               cluster info, db paths and each other without depending on
 #               MainWindow directly
+################################
+
+from common import common
+
 ################################
 
 
@@ -33,6 +37,10 @@ class AppContext:
         self.run_panel = None
         self.ai_panel = None
 
+        # Outer-nav switch callback (MainWindow.show_panel); panels call it to
+        # jump to a sibling panel without depending on the window hierarchy
+        self.show_panel = None
+
     def get_lsf_host_info(self):
         """Return per-host LSF info {host: {status, queue, group}}, same source
         as the HOSTS tab. Refreshes bhosts/host_queue/host_group caches first.
@@ -44,7 +52,14 @@ class AppContext:
 
         for key in ('bhosts', 'host_queue', 'host_group'):
             if refresh is not None:
-                refresh(key)
+                # fresh_lsf_info re-raises fetch errors by design; this runs
+                # inside a QTimer slot, where an unhandled exception aborts
+                # the whole GUI. Keep the last cached data instead.
+                try:
+                    refresh(key)
+                except Exception as error:
+                    common.bprint(f'Failed to refresh LSF {key} info: {error}',
+                                   date_format='%Y-%m-%d %H:%M:%S', level='Warning')
 
         bhosts_dic = getattr(self.lsf_panel, 'bhosts_dic', {})
         host_queue_dic = getattr(self.lsf_panel, 'host_queue_dic', {})

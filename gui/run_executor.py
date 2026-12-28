@@ -3,16 +3,15 @@
 # File Name   : run_executor.py
 # Author      : liyanqing.1987
 # Created On  : 2026-08-24
-# Description : Background executor for the Run panel. Runs a shell command across
-#               many hosts concurrently with per-host timeout, emitting signals
-#               as each host finishes so the GUI can stream results. Assumes ssh
-#               passwordless access is already configured on the target hosts
+# Description : Background executor for the Run panel: runs a shell command on
+#               many hosts concurrently with a per-host timeout, streaming
+#               results
 ################################
 
+import re
 import shlex
 import threading
 import time
-
 from PyQt5.QtCore import QThread, pyqtSignal
 
 try:
@@ -22,6 +21,27 @@ try:
 except ImportError:
     pexpect = None
     HAS_PEXPECT = False
+
+
+# ssh itself returns 255 when it fails to resolve/connect/authenticate (a
+# remote command can also return 255, so the message must match too). These
+# keywords come from OpenSSH's client-side error messages.
+_SSH_UNREACH_PATTERN = re.compile(
+    r'(connection refused|connection timed out|could not resolve|'
+    r'name or service not known|no route to host|network is unreachable|'
+    r'permission denied|host key verification failed)',
+    re.IGNORECASE)
+
+
+def _looks_unreachable(exit_code, output):
+    """True when ssh (not the remote command) failed to reach the host.
+
+    ``expect(pexpect.EOF)`` returns on EOF instead of raising, so a host-level
+    ssh failure surfaces as exit status 255 rather than a pexpect exception.
+    Require both the 255 status and a known ssh error message so a remote
+    command that legitimately exits 255 is not misclassified.
+    """
+    return exit_code == 255 and bool(_SSH_UNREACH_PATTERN.search(output or ''))
 
 
 def _ssh_command(host, command, ssh_command_base):
@@ -62,20 +82,27 @@ def _run_on_host(host, command, timeout, ssh_command_base):
     child = None
 
     try:
-        child = pexpect.spawn(cmd, timeout=timeout, use_poll=True, encoding='utf-8')
+        # codec_errors='replace': remote output is not guaranteed to be UTF-8
+        # (GBK logs, binary content). With the strict default one bad byte
+        # aborts expect() and turns a successful command into FAIL with the
+        # real output discarded
+        child = pexpect.spawn(cmd, timeout=timeout, use_poll=True,
+                              encoding='utf-8', codec_errors='replace')
         child.expect(pexpect.EOF)
-        output = child.before or ''
+        output = (child.before or '').rstrip()
         child.close()
-        result['output'] = output.rstrip()
+        result['output'] = output
         result['exit_code'] = child.exitstatus if child.exitstatus is not None else -1
-        result['status'] = 'OK' if child.exitstatus == 0 else 'FAIL'
+
+        # expect(EOF) returns instead of raising, so host-level ssh failures are
+        # classified here from the exit status + message (see _looks_unreachable)
+        if _looks_unreachable(result['exit_code'], output):
+            result['status'] = 'UNREACH'
+        else:
+            result['status'] = 'OK' if result['exit_code'] == 0 else 'FAIL'
     except pexpect.exceptions.TIMEOUT:
         result['status'] = 'TIMEOUT'
         result['output'] = f'Timeout after {timeout}s.'
-    except pexpect.exceptions.EOF:
-        # ssh exited without producing the expected EOF marker (e.g. unreachable)
-        result['status'] = 'UNREACH'
-        result['output'] = 'Host unreachable or ssh failed to connect.'
     except Exception as error:
         result['status'] = 'FAIL'
         result['output'] = f'{type(error).__name__}: {error}'
@@ -123,11 +150,21 @@ class RunThread(QThread):
         self._stop_event.set()
 
     def run(self):
+        # all_finished is the panel's only way to re-enable the Run button and
+        # hide the progress overlay, so it must fire even when spawning a worker
+        # fails (e.g. RuntimeError "can't start new thread" at the OS thread
+        # cap) — an unhandled exception here would leave the panel stuck on
+        # "running" forever, or abort the GUI via Qt's virtual-override
+        # qFatal.
+        try:
+            self._run_hosts()
+        finally:
+            self.all_finished.emit()
+
+    def _run_hosts(self):
         total = len(self.hosts_list)
 
         if total == 0:
-            self.all_finished.emit()
-
             return
 
         semaphore = threading.Semaphore(self.max_parallel)
@@ -150,8 +187,6 @@ class RunThread(QThread):
 
         for t in threads_list:
             t.join()
-
-        self.all_finished.emit()
 
     def _worker(self, host, semaphore):
         try:

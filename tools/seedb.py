@@ -17,8 +17,7 @@ from common import common_db_path
 from common import common_sqlite3
 from common import common_config
 
-config_lsf = common_config.load_config('lsf')
-
+config_lsf = common_config.load_config_required('lsf')
 os.environ['PYTHONUNBUFFERED'] = '1'
 
 
@@ -99,7 +98,7 @@ def get_table_columns(db_file, table_name):
     conn = None
 
     try:
-        (result, conn) = common_sqlite3.connect_db_file(db_file, '')
+        (result, conn) = common_sqlite3.connect_db_file(db_file, 'read')
 
         if result == 'failed' or conn == '':
             return columns
@@ -171,7 +170,8 @@ def seedb(db_file, table_list, key_list, number):
                     common.bprint('========')
                     continue
 
-                display_key_list = all_columns
+                # Empty table: keep the user's valid -k selection if given
+                display_key_list = key_list if key_list else all_columns
 
             length = get_length(display_key_list)
             format_string = '%-' + str(length + 10) + 's'

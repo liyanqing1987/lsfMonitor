@@ -73,13 +73,14 @@ class Sampling:
         """
         bjobs_dic = common_lsf.get_bjobs_uf_info('bjobs -u all -a -UF')
         finish_job_dic = {}
-        finish_job_set = set(job_id_list)
+        # The table stores job_id as INT while bjobs gives TEXT: compare as str.
+        finish_job_set = set(str(job_id) for job_id in job_id_list)
 
         for job in bjobs_dic:
             if bjobs_dic[job]['status'].strip() not in self.sample_status_list:
                 continue
 
-            if bjobs_dic[job]['job_id'] in finish_job_set:
+            if str(bjobs_dic[job]['job_id']) in finish_job_set:
                 continue
 
             job_finished_time = datetime.datetime.strptime(bjobs_dic[job]['finished_time'], '%a %b %d %H:%M:%S')
@@ -117,7 +118,7 @@ class Sampling:
             common_sqlite3.create_sql_table(job_db_file, job_db_conn, job_table_name, key_string, commit=False)
             job_id_list = []
         else:
-            job_id_list = list(common_sqlite3.get_sql_table_data(job_db_file, job_db_conn, job_table_name, ['job_id']).values())
+            job_id_list = common_sqlite3.get_sql_table_data(job_db_file, job_db_conn, job_table_name, ['job_id']).get('job_id', [])
 
         bjobs_dic, job_list = self.sampling_lsf_finish_job(job_id_list=job_id_list)
 
@@ -134,11 +135,13 @@ class Sampling:
 
             logger.debug('Sampling for job %s ...' % str(job))
 
-            # If job table (with old data) has been on the job_db_file, drop it.
-            if job_table_name in job_table_list:
-                common_sqlite3.insert_into_sql_table(job_db_file, job_db_conn, job_table_name, value_string, commit=False)
+            common_sqlite3.insert_into_sql_table(job_db_file, job_db_conn, job_table_name, value_string, commit=False)
 
-        job_db_conn.commit()
+        try:
+            common_sqlite3.commit_shared(job_db_conn)
+        except Exception as error:
+            logger.warning('Failed to commit job db %s: %s', job_db_file, error)
+
         job_db_conn.close()
         logger.info('    Done ( %s jobs).' % str(len(job_list)))
 

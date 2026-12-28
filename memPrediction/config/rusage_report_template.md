@@ -45,7 +45,7 @@ img{
 ### 1.5 rusage difference in rate
 
 - **x**:  memory interval （unit：GB）
-- **y**:  rusage and true memory difference in rate（unit：GB）
+- **y**:  rusage and true memory difference in rate（unit：%）
 
 ![avatar]($DIFFERENCE_RATE_HISTOGRAM)
 
@@ -70,23 +70,23 @@ $TOTAL_UNDER_RUSAGE_MEMORY_TABLE
 ## II analysis based on user
 
 - **over_rusage_sum**
-  - the sum of (rusage memory - max memory ) group by user when the user rusage memory > true max memory
+  - the sum of max(0, rusage memory - max memory) group by user (under-reserved jobs contribute 0)
 - **over_rusage_mem**
-  - the mean of (rusage memory - max memory ) group by user when the user rusage memory > true max memory
+  - the mean of max(0, rusage memory - max memory) over **all** jobs of a user (under-reserved jobs count as 0)
 - **over_rusage_num**
-  - the number of job  when rusage memory > max memory
+  - the number of jobs where rusage memory > max memory
 
 ### 2.1 tolerance pie chat
 
 
-- filter top 15 **not_tolerance_over_rusage_sum** user
+- filter top 10 **not_tolerance_over_rusage_sum** user
 
 ![avatar]($TOLERANCE_RUSAGE_USER_PIE)
 
 
 ### 2.2 table
 
-- filter top 15 **not_tolerance_over_rusage_sum** user list
+- filter top 30 **not_tolerance_over_rusage_sum** user list
 
 $TOLERANCE_PIE_CHART_TABLE
 

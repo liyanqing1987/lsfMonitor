@@ -20,6 +20,11 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 
 
+def run_flask(host='127.0.0.1', port=12345):
+    """Run the Flask app; used by web_app/setup.py --backend."""
+    app.run(host=host, port=port, threaded=True)
+
+
 @app.after_request
 def after_request(response):
     response.headers.add('Access-Control-Allow-Origin', '*')
@@ -36,6 +41,7 @@ class DataProcessor:
 
     def get_job_data(self, start_date: str, end_date: str, user: str) -> pd.DataFrame:
         key = f'start_{start_date}_end_{end_date}_user_{user}'
+
         if key in self.cache:
             return self.cache.get(key)
 
@@ -49,11 +55,13 @@ class DataProcessor:
         response = s.execute()
 
         data = []
+
         for hit in response.hits:
             hit_dict = hit.to_dict()
             data.append(hit_dict)
 
         df = pd.DataFrame(data)
+
         if not df.empty:
             df.fillna(0, inplace=True)
 

@@ -17,7 +17,7 @@ from common.common_es import ESDB
 
 logger = get_logger(name='memory_web', level=logging.DEBUG)
 
-from flask import Flask, request, jsonify
+from flask import Flask, jsonify
 
 app = Flask(__name__)
 
@@ -38,6 +38,7 @@ class DataProcessor:
 
     def get_job_data(self, start_date: str, end_date: str, user: str) -> pd.DataFrame:
         key = f'start_{start_date}_end_{end_date}_user_{user}'
+
         if key in self.cache:
             return self.cache.get(key)
 
@@ -51,11 +52,13 @@ class DataProcessor:
         response = s.execute()
 
         data = []
+
         for hit in response.hits:
             hit_dict = hit.to_dict()
             data.append(hit_dict)
 
         df = pd.DataFrame(data)
+
         if not df.empty:
             df.fillna(0, inplace=True)
 

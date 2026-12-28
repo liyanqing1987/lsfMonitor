@@ -1,0 +1,95 @@
+# SLOW diagnosis rules (evidence-based).
+#
+# Same position as pend.yaml: a structured layer over raw facts for
+# programmatic consumers (bmonitor_cli --envelope / MCP job_diagnose);
+# humans can read the raw numbers. Unlike pend (LSF prints official
+# reason text) slow has no official reason — these rules use RELATIVE
+# thresholds only (ratios and percentages whose meaning is stable across
+# environments), never absolute host-specific values.
+#
+# EDA reality covered by these rules (verified against live jobs and the
+# lsf_job_diagnosis skill):
+#   - a tool waiting on an EDA license checkout shows RUN with a LOW
+#     idle_factor (license is suspect #1 before IO/lock theories)
+#   - "CPU busy" is NOT proof of progress: internal infinite loops /
+#     hangs also burn CPU — only the tool's log can tell real work from
+#     a stuck tool (no new lines / repeated messages)
+#   - a buggy tool can flood its log (log file swelling fast) and drag
+#     the job with IO; the log's size/mtime exposes it
+#   - NFS/IO stalls show low idle_factor with no CPU load
+# The last rule is a deliberately always-matching triage fallback: it
+# gives the next log checks (not a conclusion) so every slow diagnosis
+# ends with actionable steps instead of "no known pattern".
+#
+# Facts are flat names built by "bmonitor_cli job <id> --diagnose slow":
+#   idle_factor / cpu_time / mem_mb / rusage_mem_mb / max_mem_mb /
+#   job_cwd / started_on / started_time / host_status / host_ut /
+#   host_free_mem_mb
+#
+# Matching order: high severity first, first hit wins. Expressions are
+# evaluated with common.safe_eval_expr (flat names, no attribute access).
+# Unmatched numeric facts are NOT guessed at (the raw numbers stay in the
+# output). Deliberately NO node-free-memory rule: without the node's total
+# memory a free-MB threshold would be an environment-specific absolute
+# value (breaks on other hardware); the raw host_mem stays in the output
+# for the consumer to judge.
+
+rules:
+  - id: SLOW_MEM_NEAR_LIMIT
+    title: "内存用量接近预留上限"
+    severity: high
+    when: "rusage_mem_mb > 0 and max_mem_mb > 0 and max_mem_mb / rusage_mem_mb >= 0.9"
+    confidence: 0.85
+    summary: "内存峰值 {{max_mem_mb}}MB 已达预留 {{rusage_mem_mb}}MB 的 90% 以上，逼近 OOM 边界"
+    evidence: ["max_mem_mb", "rusage_mem_mb", "mem_mb"]
+    actions: []
+
+  - id: SLOW_IDLE_LICENSE_FIRST
+    title: "CPU 空闲（首要怀疑 EDA license 等待）"
+    severity: medium
+    when: "idle_factor >= 0 and idle_factor < 0.3"
+    confidence: 0.7
+    summary: "idle_factor={{idle_factor}}：CPU 大量空闲、作业'看上去不动'——EDA 工具阻塞在 license checkout 是首要怀疑（工具进程活着但不消耗 CPU），先查应用日志的 license 痕迹再确认占用，其次才是 IO/NFS、锁、交互式等待"
+    evidence: ["idle_factor", "cpu_time", "started_on"]
+    actions:
+      - cmd: "grep -ciE 'waiting for license|checkout failed|license.*denied|FATAL.*licen' <log>"
+        impact: "查应用日志的 license 等待痕迹（>0 即确认）"
+        requires_admin: false
+        reversible: false
+      - cmd: "bmonitor_cli db license --feature <feature>"
+        impact: "查 license 最新快照（issued/in_use/available 与占用者）"
+        requires_admin: false
+        reversible: false
+
+  - id: SLOW_NODE_CPU_BUSY
+    title: "节点 CPU 繁忙（未必在真算）"
+    severity: medium
+    when: "idle_factor >= 0.5 and host_ut >= 85"
+    confidence: 0.6
+    summary: "idle_factor={{idle_factor}} 且节点 CPU 利用率 {{host_ut}}%——CPU 在忙，但'忙'不等于'有进展'：需查工具日志确认有无新输出，排除工具内部死循环/挂起（重复刷同一消息、无新行都是死循环特征）；日志持续新增才是真正在算"
+    evidence: ["idle_factor", "host_ut", "cpu_time", "host_status"]
+    actions:
+      - cmd: "tail -20 <log>; sleep 30; tail -20 <log>"
+        impact: "两次对比日志有无新输出：无新输出=内部挂起/死循环；重复刷同一消息=循环 bug"
+        requires_admin: false
+        reversible: false
+
+  - id: SLOW_LOG_TRIAGE
+    title: "下一步检查清单（应用日志三查，非结论）"
+    severity: low
+    # Always-matching fallback: also catches just-started jobs whose
+    # idle_factor bjobs has not generated yet (None skips the numeric
+    # rules above without being misread as 0.0)
+    when: "True"
+    confidence: 0.5
+    summary: "按序检查应用日志（工作目录 {{job_cwd}}）：① license 痕迹（waiting for license / checkout failed / retry）；② 日志进展（两次 tail 对比——长时间不更新=挂起，重复刷同一消息=死循环 bug）；③ 日志体积（du -sh——增长极快=工具 bug 在疯狂刷日志，同时拖垮 IO）；④ NFS/IO（lsload 的 io/pg 列 + ls -l 看 mtime 是否还在动）"
+    evidence: ["idle_factor", "started_on", "job_cwd"]
+    actions:
+      - cmd: "ls -lt {{job_cwd}}/*.log | head -5"
+        impact: "定位工作目录下最新日志与最后修改时间"
+        requires_admin: false
+        reversible: false
+      - cmd: "du -sh {{job_cwd}}/*.log"
+        impact: "看日志体积（暴涨=刷日志 bug）"
+        requires_admin: false
+        reversible: false

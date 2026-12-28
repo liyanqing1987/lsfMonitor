@@ -28,12 +28,18 @@ _lsf_unit_cache = None
 
 
 def get_lsf_unit():
-    """返回集群 LSF_UNIT_FOR_LIMITS(KB/MB/GB/TB)，进程内缓存。"""
+    """返回集群 LSF_UNIT_FOR_LIMITS(KB/MB/GB/TB)，进程内缓存；检测不到调度环境时保底 MB。"""
     global _lsf_unit_cache
 
     if _lsf_unit_cache is None:
         try:
-            _lsf_unit_cache = common_lsf.get_lsf_unit_for_limits()
+            (tool, _tool_version, _cluster, _master) = common_lsf.get_lsid_info()
+
+            # 只有 lsid 确认了调度环境才信单位检测，否则预测机保底 MB
+            if tool:
+                _lsf_unit_cache = common_lsf.get_lsf_unit_for_limits()
+            else:
+                _lsf_unit_cache = 'MB'
         except Exception as error:
             logger.error("Could not get LSF_UNIT_FOR_LIMITS, fallback to MB: %s" % str(error))
             _lsf_unit_cache = 'MB'
@@ -64,7 +70,10 @@ def read_args():
     predict_model_group.add_argument('--started_time', help='job begin time')
     predict_model_group.add_argument('--rusage_mem', default=0, help='job reserve memory')
     predict_model_group.add_argument('--user', default=0, help='job submission user')
-    predict_model_group.add_argument('--extra', action='store_true', default=False, help='Using Other factors.')
+    predict_model_group.add_argument(
+        '--extra', action='store_true', default=False,
+        help='use extra factors configured in extra_encode_column_list; '
+             'also reads job info from --job_yaml instead of the command line')
     predict_model_group.add_argument('-d', '--debug', default=False, action='store_true', help='debug mode')
 
     args = parser.parse_args()
@@ -145,9 +154,45 @@ class PredictModel:
         except (TypeError, ValueError):
             return 1
 
+    # 预测封顶(宁小勿大)：提交时预测过大(如 TB 级)会让作业带巨额 rusage 排队、
+    # 无主机可调度而永远 PEND；运行时 bmod 下调救不了根本跑不起来的作业。
+    # 按用户历史均值封顶，压住模型对异常文本组合(job_name='default' 等)的荒谬外推。
+    PREDICT_CAP_FACTOR = 4.0
+    PREDICT_CAP_FLOOR_GB = 32.0
+
+    def _clamp_predict_memory(self, predict_memory, user):
+        try:
+            predict_memory = float(predict_memory)
+        except (TypeError, ValueError):
+            return predict_memory
+
+        # predict_web 把请求 form 转成单行 DataFrame 传入，.get('user') 取到的是 Series；
+        # 规整为标量再查用户画像，避免对 Series 求 bool 抛 ambiguous 异常。
+        if hasattr(user, 'tolist'):
+            user = user.tolist()
+
+        if isinstance(user, (list, tuple)):
+            user = user[0] if user else None
+
+        if user is not None:
+            user = str(user)
+
+        user_df = getattr(self, 'user_df_dic', {}) or {}
+        user_info = user_df.get(user) if user else None
+        mean_gb = float(user_info.get('user_max_mem_mean', 0.0) or 0.0) if user_info else 0.0
+
+        cap_gb = max(mean_gb * self.PREDICT_CAP_FACTOR, self.PREDICT_CAP_FLOOR_GB)
+
+        if predict_memory > cap_gb:
+            logger.warning("predict max memory %.2f GB capped to %.2f GB (user=%s)"
+                           % (predict_memory, cap_gb, user))
+            return cap_gb
+
+        return predict_memory
+
     @common.timer
     def predict(self, debug, job_info_dic):
-        lsf_unit_for_limits = 'MB'
+        lsf_unit_for_limits = get_lsf_unit()
         logger.info("predict max memory ... unit: %s" % str(lsf_unit_for_limits))
 
         if debug:
@@ -160,6 +205,8 @@ class PredictModel:
                 logger.error("Could not predict memory for this job, please check!")
                 logger.error("Error: %s" % str(error))
                 predict_memory = 1
+
+        predict_memory = self._clamp_predict_memory(predict_memory, job_info_dic.get('user'))
 
         result_prediction = common.memory_unit_from_gb_other(predict_memory, unit=lsf_unit_for_limits)
         result_prediction = self._to_scalar_int(result_prediction)
@@ -208,19 +255,6 @@ class PredictModel:
         job_df = self.generate_base_model_feature(job_df)
 
         return job_df
-
-    def post_generate_feature(self, job_struct_data):
-        job_struct_data = self.fill_rusage_memory(job_struct_data)
-
-        return job_struct_data
-
-    def fill_rusage_memory(self, job_struct_data):
-        logger.info("post df: %s" % str(job_struct_data))
-        rusage_factor_list = ['day_of_weekday', 'hour_of_day', 'month', 'user', 'project', 'queue']
-        job_null_rusage_df = job_struct_data.loc[job_struct_data['rusage_mem'] == 0, rusage_factor_list]
-        job_struct_data.loc[job_struct_data['rusage_mem'] == 0, 'rusage_mem'] = self.rusage_model.predict(job_null_rusage_df)
-
-        return job_struct_data
 
     def generate_time_feature(self, job_df):
         logger.info("Extract time feature ...")
@@ -309,7 +343,11 @@ class PredictModel:
             job_struct_data[column] = job_struct_data[column].astype('category')
 
         for column in encode_list:
-            job_struct_data[column] = job_struct_data[column].map(lambda s, _c=column: np.random.choice(self.enc_cats[_c].classes_, 1)[0] if s not in self.enc_cats[_c].classes_ else s)
+            # 训练未见过的类别值使用确定性兜底(该类首个训练类别)，替代 np.random.choice：
+            # 同一作业多次提交的预测结果不再随机漂移，避免 user='None' 这类缺失值
+            # 偶发命中高内存用户导致 TB 级荒谬值(抽卡根因)。
+            fallback_class = self.enc_cats[column].classes_[0]
+            job_struct_data[column] = job_struct_data[column].map(lambda s, _c=column, _fb=fallback_class: _fb if s not in self.enc_cats[_c].classes_ else s)
             job_struct_data[column] = self.enc_cats[column].transform(list(job_struct_data[column].values))
             job_struct_data[column] = job_struct_data[column].astype('category')
             job_struct_data[column] = job_struct_data[column].astype('int')
@@ -363,7 +401,7 @@ def get_job_predict_memory(args):
         return 1
 
     if not os.path.exists(args.config):
-        logger.error("Could not find config: %s, please check!" % config)
+        logger.error("Could not find config: %s, please check!" % args.config)
         return 1
 
     with open(args.config, 'r') as cf:
@@ -382,9 +420,11 @@ def main():
     try:
         args = read_args()
         predict = get_job_predict_memory(args)
-    except Exception:
+    except Exception as error:
+        logger.error("Could not predict memory for this job, please check!")
+        logger.error("Error: %s" % str(error))
         predict_memory = 1
-        lsf_unit_for_limits = common_lsf.get_lsf_unit_for_limits()
+        lsf_unit_for_limits = get_lsf_unit()
         predict = common.memory_unit_from_gb_other(predict_memory, unit=lsf_unit_for_limits)
 
     print("%s" % str(predict))

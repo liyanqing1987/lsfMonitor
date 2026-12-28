@@ -8,7 +8,7 @@ from collections import defaultdict
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from elasticsearch_dsl import Search, A
+from elasticsearch_dsl import Search
 
 sys.path.append(str(os.environ['MEM_PREDICTION_INSTALL_PATH']))
 from common.common_es import ESDB
@@ -33,6 +33,7 @@ class DataProcessor:
 
         for hit in results:
             job = hit['_source']
+
             try:
                 start_time = int(job['started_time'])
                 end_time = int(job['finished_time'])
@@ -50,6 +51,7 @@ class DataProcessor:
             timestamps.append(end_bucket)
 
         timestamps = sorted(set(timestamps))
+
         if not timestamps:
             print("无有效数据")
             return
@@ -65,6 +67,7 @@ class DataProcessor:
 
         for ts in time_series:
             events = delta.get(ts, [])
+
             for event_type, mem in events:
                 if event_type == 'start':
                     heapq.heappush(active_jobs, (-mem, mem))  # 用大顶堆，方便 FFD
@@ -73,6 +76,7 @@ class DataProcessor:
                         active_jobs.remove((-mem, mem))  # O(N)，如果慢可以用 Counter 或更优结构
                     except ValueError:
                         pass
+
             heapq.heapify(active_jobs)
 
             active_mem_list = [mem for (_, mem) in active_jobs]
@@ -132,6 +136,7 @@ class DataProcessor:
 
         for hit in results:
             job = hit['_source']
+
             try:
                 start_time = int(job['started_time'])
                 end_time = int(job['finished_time'])
@@ -159,9 +164,6 @@ class DataProcessor:
         )
         df["slots_per_tb"] = df["cpu_slots"] / df["mem_tb"]
 
-        import matplotlib.pyplot as plt
-        import seaborn as sns
-
         summary = (
             df.groupby("mem_bin")["slots_per_tb"]
             .agg(avg="mean", p50=lambda x: x.quantile(0.5),
@@ -182,6 +184,7 @@ class DataProcessor:
                 else:
                     active_mem -= mem
                     active_cpu -= slots
+
             concurrency.append((ts, active_mem, active_cpu))
 
         df_concurrent = pd.DataFrame(concurrency, columns=["timestamp", "mem_tb", "cpu_slots"])
@@ -222,6 +225,7 @@ class DataProcessor:
         print(f"[指标6] Over-commit 比  Mean={over_mean:.2f}  P90={over_p90:.2f}")
 
         return summary, df_concurrent
+
     def ffd_pack(self, mem_list):
         caps = [int(4096 * 0.8), int(2048 * 0.8), int(500 * 0.9)]
         counts = [0, 0, 0]
@@ -231,17 +235,20 @@ class DataProcessor:
 
         for mem in mem_list:
             placed = False
+
             for i in range(len(bins)):
                 if bins[i] >= mem:
                     bins[i] -= mem
                     placed = True
                     break
+
             if not placed:
                 for idx, cap in enumerate(caps[::-1]):
                     if cap >= mem:
                         counts[len(caps) - 1 - idx] += 1
                         bins.append(cap - mem)
                         break
+
         return counts[2], counts[1], counts[0]
 
     def get_total_duration_by_memory(self, start_date, end_date):

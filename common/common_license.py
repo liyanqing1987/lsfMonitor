@@ -9,10 +9,12 @@
 
 import os
 import re
+import shlex
+import socket
 import sys
 import time
 import datetime
-from concurrent.futures import ProcessPoolExecutor, as_completed, TimeoutError
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 if 'LSFMONITOR_INSTALL_PATH' in os.environ:
     sys.path.append(str(os.environ['LSFMONITOR_INSTALL_PATH']))
@@ -20,6 +22,122 @@ if 'LSFMONITOR_INSTALL_PATH' in os.environ:
 from common import common
 
 os.environ['PYTHONUNBUFFERED'] = '1'
+
+LICENSE_FILE_NAME = 'LM_LICENSE_FILE'
+_SAFE_CLUSTER_PATTERN = re.compile(r'^[A-Za-z0-9_.-]+$')
+
+
+def get_license_file_candidates(install_path='', cluster=''):
+    """Return LM_LICENSE_FILE paths, cluster-specific first."""
+    if not install_path:
+        install_path = os.environ.get('LSFMONITOR_INSTALL_PATH', '')
+
+    config_dir = os.path.join(install_path, 'config', 'license')
+    candidates = []
+
+    if cluster and _SAFE_CLUSTER_PATTERN.match(str(cluster)):
+        candidates.append(os.path.join(config_dir, f'{LICENSE_FILE_NAME}_{cluster}'))
+
+    candidates.append(os.path.join(config_dir, LICENSE_FILE_NAME))
+
+    return candidates
+
+
+def read_license_file(file_path):
+    """Return non-empty, non-comment lines from an LM_LICENSE_FILE."""
+    servers = []
+
+    if not file_path or not os.path.exists(file_path):
+        return servers
+
+    try:
+        # License files are hand-maintained; tolerate non-UTF-8 bytes (e.g. a
+        # GBK comment) instead of failing the whole license load
+        with open(file_path, 'r', errors='ignore') as handle:
+            for line in handle:
+                line = line.strip()
+
+                if line and not line.startswith('#'):
+                    servers.append(line)
+    except OSError as error:
+        common.bprint(f'Failed to read "{file_path}": {error}', level='Warning')
+
+    return servers
+
+
+def _find_license_servers(install_path='', cluster=''):
+    """Return (file_path, servers) for the first candidate with entries."""
+    for file_path in get_license_file_candidates(install_path, cluster):
+        servers = read_license_file(file_path)
+
+        if servers:
+            return file_path, servers
+
+    return '', []
+
+
+def resolve_license_file(install_path='', cluster=''):
+    """Return the first candidate that yields server entries, else ''."""
+    (file_path, _servers) = _find_license_servers(install_path, cluster)
+
+    return file_path
+
+
+def apply_license_file(install_path='', cluster=''):
+    """Point LM_LICENSE_FILE at the best platform file.
+
+    Returns the file used. '' means no platform file had servers, so the
+    shell's LM_LICENSE_FILE is left untouched.
+    """
+    (file_path, servers) = _find_license_servers(install_path, cluster)
+
+    if file_path:
+        os.environ['LM_LICENSE_FILE'] = ':'.join(servers)
+
+    return file_path
+
+
+LICENSE_SERVER_PATTERN = re.compile(r'^\d+@[A-Za-z0-9._-]+$')
+LICENSE_SERVER_TOKEN = re.compile(r'\d+@[A-Za-z0-9._-]+')
+
+
+def valid_license_server(value):
+    """True when a license server token is a plain port@host string."""
+
+    return bool(LICENSE_SERVER_PATTERN.match(str(value or '').strip()))
+
+
+def _port_ip(server):
+    """Return (port, ip) for a port@host entry, or None if it cannot resolve.
+
+    Two hostnames sharing an IP on the same port are the same lmgrd.
+    """
+
+    value = str(server or '')
+
+    if not valid_license_server(value):
+        return None
+
+    (port, host) = value.split('@', 1)
+
+    try:
+        ip = socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+    except (socket.gaierror, OSError, UnicodeError) as error:
+        common.bprint(f'Cannot resolve "{host}" for "{value}": {error}. Alias dedupe is skipped for it.', level='Debug')
+        return None
+
+    return (port, ip)
+
+
+def extract_license_servers(text):
+    """Split a module/env line into single port@host tokens.
+
+    Module files commonly write colon-separated lists
+    ('27020@ic-lic7:27020@ic-lic9'); the token regex stops at ':' so every
+    server is validated individually instead of dropping the whole list.
+    """
+
+    return LICENSE_SERVER_TOKEN.findall(str(text or ''))
 
 
 class GetLicenseInfo():
@@ -51,11 +169,11 @@ class GetLicenseInfo():
         """
         lmstat_command = str(self.lmstat_path) + ' -a -i'
 
-        if specified_server:
-            lmstat_command = str(lmstat_command) + ' -c ' + str(specified_server)
+        if specified_server and valid_license_server(specified_server):
+            lmstat_command = str(lmstat_command) + ' -c ' + shlex.quote(str(specified_server))
 
         if self.specified_feature:
-            lmstat_command = str(lmstat_command) + ' ' + str(self.specified_feature)
+            lmstat_command = str(lmstat_command) + ' ' + shlex.quote(str(self.specified_feature))
 
         if self.bsub_command:
             lmstat_command = str(self.bsub_command) + ' "' + str(lmstat_command) + '"'
@@ -96,6 +214,9 @@ class GetLicenseInfo():
             stdout_list = []
             lm_license_file_list = os.environ.get('LM_LICENSE_FILE', '').split(':')
 
+            # Each server is an independent "bsub ... -Is lmstat" call. Keep
+            # the burst bounded at 16: raising it further did not help in
+            # testing because 1-2 slow servers set the tail latency
             executor = ProcessPoolExecutor(max_workers=min(len(lm_license_file_list), 16))
             job_list = []
 
@@ -105,8 +226,15 @@ class GetLicenseInfo():
                         lmstat_command = self.get_lmstat_command(specified_server=lm_license_file)
                         job_list.append(executor.submit(common.run_command, lmstat_command, timeout=120))
 
+                # Each lmstat job already carries its own 120s timeout (above), so
+                # do NOT impose a global as_completed timeout: with a bounded
+                # worker pool and N servers, a 150s total cap would abandon every future that
+                # had not yet been iterated — silently dropping the majority of
+                # servers' results (with a systematic bias toward the fastest
+                # respondents). Iterate without a total deadline so each server's
+                # output is collected once its own per-job timeout fires.
                 try:
-                    for job in as_completed(job_list, timeout=150):
+                    for job in as_completed(job_list):
                         try:
                             (return_code, stdout, stderr) = job.result()
 
@@ -114,11 +242,8 @@ class GetLicenseInfo():
                                 stdout_list.extend(stdout.decode('utf-8', errors='replace').split('\n'))
                         except Exception as error:
                             common.bprint(f'lmstat job failed: {error}', level='Warning')
-                except TimeoutError:
-                    common.bprint('Some lmstat jobs timed out after 150s, results may be incomplete.', level='Warning')
-
-                    for pending_job in job_list:
-                        pending_job.cancel()
+                except Exception as error:
+                    common.bprint(f'lmstat result collection failed: {error}', level='Warning')
             finally:
                 # Each lmstat carries its own 120s timeout, so do not block the
                 # caller on a stuck worker while shutting the pool down
@@ -135,11 +260,17 @@ class GetLicenseInfo():
         feature = ''
         expires_mark = False
         vendor_daemon_status_mark = False
+        dropped_expires = {}
 
         license_compile_dic = {'empty_line': re.compile(r'^\s*$'),
                                'license_server_status': re.compile(r'^\s*License server status: (\S+)\s*$'),
                                'license_files': re.compile(r'^\s*License file\(s\) on (\S+): (\S+):\s*$'),
-                               'license_server': re.compile(r'^\s*(\S+): license server (\S+?) .* (\S+?)\s*$'),
+                               # lmgrd status line: "<host>: license server UP|DOWN",
+                               # optionally followed by "(MASTER)" and a version.
+                               # The old form required a middle token, so the common
+                               # "UP v11.19" / "DOWN v11.19" lines never matched and
+                               # the server status silently stayed UNKNOWN.
+                               'license_server': re.compile(r'^\s*(\S+): license server (\S+)(?:\s+\(MASTER\))?(?:\s+(\S+))?\s*$'),
                                'vendor_daemon_status': re.compile(r'^\s*Vendor daemon status \(on (.+)\):\s*$'),
                                'vendor_daemon_up': re.compile(r'^\s*(\S+): UP (\S+)\s*$'),
                                'vendor_daemon_down': re.compile(r'^\s*(\S+): (The desired vendor daemon is down|Cannot read data from license server system)\..*$'),
@@ -163,10 +294,31 @@ class GetLicenseInfo():
                               'vendor': my_match.group(4),
                               'expires': my_match.group(5)}
 
-                for vendor_daemon in license_dic[license_server]['vendor_daemon'].keys():
-                    if feature in license_dic[license_server]['vendor_daemon'][vendor_daemon]['feature']:
-                        license_dic[license_server]['vendor_daemon'][vendor_daemon]['expires'].setdefault(feature, [])
-                        license_dic[license_server]['vendor_daemon'][vendor_daemon]['expires'][feature].append(expire_dic)
+                # The expire_info line itself carries the vendor daemon name
+                # (group(4) -> expire_dic['vendor']). Use it to place the record
+                # on exactly that vendor, instead of iterating every vendor on
+                # the server and appending to each one that happens to carry the
+                # same feature name (which duplicated expires and mislabeled the
+                # vendor when two vendor daemons share a feature name). This does
+                # not depend on the `vendor_daemon` cursor variable, so it is
+                # correct regardless of whether lmstat prints the expires section
+                # per-vendor or as one global block.
+                expire_vendor = expire_dic['vendor']
+                server_vendor_daemon_dic = license_dic[license_server]['vendor_daemon']
+
+                if expire_vendor in server_vendor_daemon_dic:
+                    server_vendor_daemon_dic[expire_vendor]['expires'].setdefault(feature, [])
+                    server_vendor_daemon_dic[expire_vendor]['expires'][feature].append(expire_dic)
+                else:
+                    # The vendor daemon is not in the status section. This happens
+                    # when the daemon is fully down: lmstat -a -i still lists its
+                    # feature expires (sourced from the license file), but the
+                    # "Vendor daemon status" block only names the daemons it could
+                    # probe. Drop the record but count it so we can warn once per
+                    # (server, vendor) instead of silently losing expiry data at
+                    # the exact moment a renewal alert matters most.
+                    dropped_expires.setdefault((license_server, expire_vendor), 0)
+                    dropped_expires[(license_server, expire_vendor)] += 1
             elif license_compile_dic['users_of_feature'].match(line):
                 my_match = license_compile_dic['users_of_feature'].match(line)
                 feature = my_match.group(1)
@@ -260,7 +412,7 @@ class GetLicenseInfo():
                 # (UP/DOWN/UNKNOWN), group(3) the server version
                 my_match = license_compile_dic['license_server'].match(line)
                 license_dic[license_server]['license_server_status'] = my_match.group(2)
-                license_dic[license_server]['license_server_version'] = my_match.group(3)
+                license_dic[license_server]['license_server_version'] = my_match.group(3) or ''
             elif license_compile_dic['vendor_daemon_status'].match(line):
                 vendor_daemon_status_mark = True
             elif vendor_daemon_status_mark and license_compile_dic['vendor_daemon_up'].match(line):
@@ -282,6 +434,49 @@ class GetLicenseInfo():
                                                                                              'vendor_daemon_version': '',
                                                                                              'feature': {},
                                                                                              'expires': {}})
+
+        for (server, vendor), count in dropped_expires.items():
+            common.bprint(f'{count} expire record(s) of vendor "{vendor}" on "{server}" dropped: vendor daemon not in status section (daemon down?).', level='Warning')
+
+        # A server whose lmstat ran but produced no "License server status:"
+        # section (lmgrd down / unreachable) vanishes from license_dic with
+        # no other trace — its features read as nonexistent everywhere. Keep
+        # it visible with a DOWN placeholder and a warning instead. Only
+        # port@host entries qualify (same gate as get_lmstat_command's -c):
+        # for host-only or path entries lmstat runs without -c and reports
+        # every configured server, so a placeholder keyed on the raw entry
+        # would never match and read as a permanent false DOWN.
+        if 'LM_LICENSE_FILE' in os.environ:
+            # A hostname alias (e.g. ic-lic02 -> ic-lic26 on the same IP)
+            # makes lmgrd report its real name, so the configured alias never
+            # matches a key. When another entry on that same port+IP already
+            # answered, this alias is the same server and is simply skipped.
+            up_port_ip = set()
+
+            for key, info in license_dic.items():
+                if info['license_server_status'] == 'UP':
+                    port_ip = _port_ip(key)
+
+                    if port_ip:
+                        up_port_ip.add(port_ip)
+
+            for lm_license_file in os.environ.get('LM_LICENSE_FILE', '').split(':'):
+                if not lm_license_file or not valid_license_server(lm_license_file):
+                    continue
+
+                if lm_license_file in license_dic:
+                    continue
+
+                port_ip = _port_ip(lm_license_file)
+
+                if port_ip and port_ip in up_port_ip:
+                    continue
+
+                license_dic[lm_license_file] = {'license_files': '',
+                                                 'license_server_status': 'DOWN',
+                                                 'license_server_version': '',
+                                                 'vendor_daemon': {}}
+                common.bprint(f'License server "{lm_license_file}" has no lmstat data (server down or unreachable).', level='Warning')
 
         return license_dic
 
@@ -518,7 +713,7 @@ class FilterLicenseDic():
 
         return new_license_dic
 
-    def run(self, license_dic, server_list=None, vendor_list=None, feature_list=None, submit_host_list=None, execute_host_list=None, user_list=None, show_mode='ALL'):
+    def run(self, license_dic, server_list=None, vendor_list=None, feature_list=None, submit_host_list=None, execute_host_list=None, user_list=None, show_mode: str | list = 'ALL'):
         """
         Main function for class FilterLicenseDic.
         """
@@ -573,38 +768,108 @@ class FilterLicenseDic():
         return filtered_license_dic
 
 
+_DATETIME_TYPE = datetime.datetime
+
+ENGLISH_MONTHS = {name: index for index, name in enumerate(
+    ('jan', 'feb', 'mar', 'apr', 'may', 'jun',
+     'jul', 'aug', 'sep', 'oct', 'nov', 'dec'), 1)}
+
+START_TIME_PATTERN = re.compile(
+    r'^(?:[A-Za-z]{3}\s+)?(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})$')
+
+EXPIRES_DATE_PATTERN = re.compile(r'^(\d{1,2})-([A-Za-z]{3})-(\d{4})$')
+
+
+def _strptime_epoch(year, month, day, hour=0, minute=0, second=0):
+    """Build epoch seconds without depending on the process LC_TIME.
+
+    Bound to a module-load alias so tests that patch ``common_license.datetime``
+    still exercise a real constructor.
+    """
+
+    try:
+        return time.mktime(_DATETIME_TYPE(year, month, day, hour, minute, second).timetuple())
+    except ValueError:
+        return None
+
+
+def _expires_epoch(expire_date):
+    """Parse a "%d-%b-%Y" expiry into epoch seconds, LC_TIME independent."""
+
+    matched = EXPIRES_DATE_PATTERN.match(str(expire_date or '').strip())
+
+    if not matched:
+        common.bprint(f'Failed to parse expire_data "{expire_date}": not follow the time format "%d-%b-%Y".', level='Warning')
+        return None
+
+    month = ENGLISH_MONTHS.get(matched.group(2).lower())
+
+    if not month:
+        common.bprint(f'Failed to parse expire_data "{expire_date}": unknown month "{matched.group(2)}".', level='Warning')
+        return None
+
+    return _strptime_epoch(int(matched.group(3)), month, int(matched.group(1)))
+
+
+def _parse_start_time(start_time, compare_second=None):
+    """
+    Parse an lmstat start_time ("%a %m/%d %H:%M", no year) into epoch seconds.
+
+    The year is taken from today; when that lands after compare_second the
+    checkout belongs to the previous year, so it is retried with year-1.
+    Returns None when the value is not parsed (placeholder or bad format) so
+    each caller can apply its own failure sentinel.
+
+    Qt calls setlocale(LC_ALL, "") when QApplication starts, so strptime with
+    %a/%b would silently fail for English lmstat output under a non-English
+    LANG; parse the numeric fields explicitly instead.
+    """
+    if (not start_time) or (start_time == 'N/A') or (start_time == 'RESERVATION'):
+        return None
+
+    if compare_second is None:
+        compare_second = time.time()
+
+    matched = START_TIME_PATTERN.match(str(start_time).strip())
+
+    if not matched:
+        common.bprint(f'Value of variable "start_time" is "{start_time}", not follow the time format "%a %m/%d %H:%M".', level='Error')
+        return None
+
+    month, day, hour, minute = (int(item) for item in matched.groups())
+    current_year = datetime.date.today().year
+    start_second = _strptime_epoch(current_year, month, day, hour, minute)
+
+    if start_second is None:
+        common.bprint(f'Value of variable "start_time" is "{start_time}" with year {current_year}, not a valid date.', level='Error')
+        return None
+
+    if int(start_second) > int(compare_second):
+        # The previous year is not a leap year, so a 02/29 checkout fails
+        # here; degrade instead of raising (callers render the GUI table and
+        # write the sampler db without a try around this).
+        start_second = _strptime_epoch(current_year - 1, month, day, hour, minute)
+
+        if start_second is None:
+            common.bprint(f'Value of variable "start_time" is "{start_time}" with year {current_year - 1}, not a valid date.', level='Error')
+            return None
+
+    return start_second
+
+
 def switch_start_time(start_time, compare_second='', format=''):
     """
     Switch start_time format from "%a %m/%d %H:%M" to specified format (or start_second by default).
     """
-    new_start_time = start_time
+    start_second = _parse_start_time(start_time, compare_second or None)
 
-    if start_time and (start_time != 'N/A') and (start_time != 'RESERVATION'):
-        # Switch start_time to start_second
-        current_year = datetime.date.today().year
-        start_time_with_year = str(current_year) + ' ' + str(start_time)
+    if start_second is None:
+        return start_time
 
-        try:
-            start_second = time.mktime(time.strptime(start_time_with_year, '%Y %a %m/%d %H:%M'))
-        except Exception:
-            common.bprint(f'Value of variable "start_time_with_year" is "{start_time_with_year}", not follow the time format "%Y %a %m/%d %H:%M".', level='Error')
-            return new_start_time
+    if format:
+        return time.strftime(format, time.localtime(start_second))
 
-        if not compare_second:
-            compare_second = time.time()
-
-        if int(start_second) > int(compare_second):
-            current_year = int(datetime.date.today().year) - 1
-            start_time_with_year = str(current_year) + ' ' + str(start_time)
-            start_second = time.mktime(time.strptime(start_time_with_year, '%Y %a %m/%d %H:%M'))
-
-        # Switch start_second to expected time format
-        if format:
-            new_start_time = time.strftime(format, time.localtime(start_second))
-        else:
-            new_start_time = start_second
-
-    return new_start_time
+    return start_second
 
 
 def switch_expires_date(expires_date):
@@ -617,44 +882,107 @@ def switch_expires_date(expires_date):
     new_expires_date = expires_date
 
     if re.match(r'\d+-[a-zA-Z]+-\d{4}$', expires_date):
-        new_expires_date = datetime.datetime.strptime(expires_date, '%d-%b-%Y').strftime('%Y-%m-%d')
+        # FlexNet writes permanent licences as "1-jan-0000" and vendors do
+        # typo dates (31-Apr); both pass the regex but fail strptime, and the
+        # Expires tab renders without a try. Parse the month name explicitly
+        # because %b follows LC_TIME.
+        matched = EXPIRES_DATE_PATTERN.match(expires_date)
+
+        if matched:
+            month = ENGLISH_MONTHS.get(matched.group(2).lower())
+
+            if month:
+                try:
+                    new_expires_date = datetime.datetime(
+                        int(matched.group(3)), month, int(matched.group(1))).strftime('%Y-%m-%d')
+                except ValueError:
+                    return expires_date
 
     return new_expires_date
+
+
+def sync_usage_rows(conn, table_name, license_server, vendor_daemon, feature, usage_list, sample_second, sample_time):
+    """Update existing checkouts and insert new ones for one feature table.
+
+    Matching uses the same identity as the legacy per-checkout SELECT
+    (user/submit_host/execute_host/num/version/start_time; the table itself
+    already scopes server/vendor/feature). Candidate rows are fetched in
+    start_time chunks, so a feature with thousands of checkouts costs a few
+    queries instead of one full table scan per checkout.
+
+    Returns (updated_entries, inserted_entries).
+    """
+    if not usage_list:
+        return (0, 0)
+
+    quoted_table = str(table_name).replace('"', '""')
+    start_times = sorted({str(usage.get('start_time', '')) for usage in usage_list})
+    existing_ids = {}
+
+    for offset in range(0, len(start_times), 400):
+        chunk = start_times[offset:offset + 400]
+        placeholders = ','.join(['?'] * len(chunk))
+        rows = conn.execute(f'SELECT id, server, vendor, feature, user, submit_host, execute_host, num, version, start_time FROM "{quoted_table}" WHERE start_time IN ({placeholders})', chunk).fetchall()
+
+        for row in rows:
+            key = tuple(str(value) for value in row[1:])
+            existing_ids.setdefault(key, []).append(row[0])
+
+    updated = 0
+    inserted = 0
+
+    for usage in usage_list:
+        user = str(usage.get('user', ''))
+        submit_host = str(usage.get('submit_host', ''))
+        execute_host = str(usage.get('execute_host', ''))
+        license_num = str(usage.get('license_num', ''))
+        version = str(usage.get('version', ''))
+        start_time = str(usage.get('start_time', ''))
+        row_ids = existing_ids.get((str(license_server), str(vendor_daemon), str(feature), user, submit_host, execute_host, license_num, version, start_time))
+
+        if row_ids:
+            for row_id in row_ids:
+                conn.execute(f'UPDATE "{quoted_table}" SET sample_second=?, sample_time=? WHERE id=?', [sample_second, sample_time, row_id])
+
+            updated += 1
+        else:
+            start_second = switch_start_time(start_time, compare_second=sample_second)
+            conn.execute(f'INSERT INTO "{quoted_table}" (sample_second, sample_time, server, vendor, feature, user, submit_host, execute_host, num, version, start_second, start_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                         [sample_second, sample_time, license_server, vendor_daemon, feature, user, submit_host, execute_host, license_num, version, start_second, start_time])
+            inserted += 1
+
+    return (updated, inserted)
 
 
 def switch_start_time_to_seconds(start_time):
     """
     Switch start_time (on lmstat output) into seconds format from 1970.
     """
-    start_seconds = 0
+    start_seconds = _parse_start_time(start_time)
 
-    if start_time and (start_time != 'N/A') and (start_time != 'RESERVATION'):
-        current_year = datetime.date.today().year
-        start_time_with_year = str(current_year) + ' ' + str(start_time)
+    if start_seconds is None:
+        return 0
 
-        try:
-            start_seconds = int(time.mktime(time.strptime(start_time_with_year, '%Y %a %m/%d %H:%M')))
-        except Exception:
-            common.bprint(f'Value of variable "start_time_with_year" is "{start_time_with_year}", not follow the time format "%Y %a %m/%d %H:%M".', level='Error')
-            return start_seconds
-
-        current_seconds = int(time.time())
-
-        if start_seconds > current_seconds:
-            current_year = int(datetime.date.today().year) - 1
-            start_time_with_year = str(current_year) + ' ' + str(start_time)
-            start_seconds = int(time.mktime(time.strptime(start_time_with_year, '%Y %a %m/%d %H:%M')))
-
-    return start_seconds
+    return int(start_seconds)
 
 
 def check_long_runtime(start_time, second_threshold=259200):
     """
     Runtime is more than second_threshold (default is 3 days), return True.
     Runtime is less than second_threshold (default is 3 days), return False.
+
+    RESERVATION / N/A / unparsable values are not a checkout and must never be
+    reported as a 3-day-old zombie (switch_start_time_to_seconds returns 0).
     """
-    current_seconds = int(time.time())
+    if not start_time or start_time in ('N/A', 'RESERVATION'):
+        return False
+
     start_seconds = switch_start_time_to_seconds(start_time)
+
+    if not start_seconds:
+        return False
+
+    current_seconds = int(time.time())
 
     if current_seconds - start_seconds >= second_threshold:
         return True
@@ -674,13 +1002,12 @@ def check_expire_date(expire_date, second_threshold=1209600):
     if re.search(r'permanent', expire_date):
         return 0
     else:
-        try:
-            expire_seconds = int(time.mktime(time.strptime(expire_date, '%d-%b-%Y')))
-        except Exception as warning:
-            common.bprint(f'Failed to parse expire_data "{expire_date}": ' + str(warning), level='Warning')
+        expiry_second = _expires_epoch(expire_date)
+
+        if expiry_second is None:
             return 0
 
-        expire_seconds = expire_seconds + 86400
+        expire_seconds = expiry_second + 86400
         current_seconds = int(time.time())
 
         if expire_seconds < current_seconds:

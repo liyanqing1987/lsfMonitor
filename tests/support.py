@@ -1,4 +1,10 @@
-"""Shared fixtures for lsfMonitor tests."""
+# -*- coding: utf-8 -*-
+################################
+# File Name   : support.py
+# Author      : liyanqing.1987
+# Created On  : 2026-10-29
+# Description : Shared fixtures for lsfMonitor tests.
+################################
 
 import os
 
@@ -37,6 +43,25 @@ ok              15.00     -     48      2      2      0      0      0      -
  Reserved        0.0   0.0   0.0    0%   0.0     0    0     0    0_m    0_m  178_g      -
 """
 
+BHOSTS_L_TWO = """HOST  cmp01
+STATUS           CPUF  JL/U    MAX  NJOBS    RUN  SSUSP  USUSP    RSV DISPATCH_WINDOW
+ok              15.00     -     48      2      2      0      0      0      -
+
+ CURRENT LOAD USED FOR SCHEDULING:
+                r15s   r1m  r15m    ut    pg    io   ls    it   tmp   swp   mem  slots
+ Total           0.0   0.0   0.0    2%   0.0     8    0 14324 1667_g 127.2_g  683_g     46
+ Reserved        0.0   0.0   0.0    0%   0.0     0    0     0    0_m    0_m  178_g      -
+
+HOST  cmp02
+STATUS           CPUF  JL/U    MAX  NJOBS    RUN  SSUSP  USUSP    RSV DISPATCH_WINDOW
+ok              15.00     -     48      2      2      0      0      0      -
+
+ CURRENT LOAD USED FOR SCHEDULING:
+                r15s   r1m  r15m    ut    pg    io   ls    it   tmp   swp   mem  slots
+ Total           0.0   0.0   0.0  250%   0.0     8    0 14324 1667_g 127.2_g  683_g     46
+ Reserved        0.0   0.0   0.0    0%   0.0     0    0     0    0_m    0_m  178_g      -
+"""
+
 BUSERS = """USER/GROUP          JL/P    MAX  NJOBS   PEND    RUN  SSUSP  USUSP    RSV
 alice               -       -    2       0       2    0      0        0
 bob                 -       -    1       1       0    0      0        0
@@ -68,6 +93,15 @@ Mon Oct 26 17:46:17: Resource usage collected. The CPU time used is 13065 second
  MAX MEM: 2 Mbytes;  AVG MEM: 2 Mbytes
 """
 
+BJOBUS_UF_ARRAY = """Job <5001[1]>, Job Name <regression_top>, User <alice>, Project <demo>, Status <RUN>, Queue <normal>, Command <make run>, Share group charged </alice>
+Mon Oct 26 17:43:07: Submitted from host <cmp01>, CWD <$HOME>, 2 Task(s), Requested Resources <span[hosts=1] rusage[mem=123]>;
+Mon Oct 26 17:43:07: Started 2 Task(s) on Host(s) <2*cmp01>, Allocated 2 Slot(s) on Host(s) <2*cmp01>, Execution Home </home/alice>, Execution CWD </home/alice>;
+
+Job <5001[2]>, Job Name <regression_top>, User <alice>, Project <demo>, Status <RUN>, Queue <normal>, Command <make run>, Share group charged </alice>
+Mon Oct 26 17:43:08: Submitted from host <cmp01>, CWD <$HOME>, 2 Task(s), Requested Resources <span[hosts=1] rusage[mem=123]>;
+Mon Oct 26 17:43:08: Started 2 Task(s) on Host(s) <2*cmp01>, Allocated 2 Slot(s) on Host(s) <2*cmp01>, Execution Home </home/alice>, Execution CWD </home/alice>;
+"""
+
 BJOBUS_UF_OPENLAVA = """Job <305>, User <alice>, Project <default>, Status <RUN>, Queue <normal>, Interactive pseudo-terminal shell mode, Command <sleep 1000>, Job Description <this is a test>
 Sun Mar 23 10:08:18: Submitted from host <cmp01>, CWD <$HOME>, 2 Processors Requested, Requested Resources <rusage[mem=123]>;
 Sun Mar 23 10:08:22: Started on 2 Hosts/Processors <cmp01> <cmp01>;
@@ -89,6 +123,62 @@ cmp02 X86_64 Intel 100.0 8 16G 32G Yes
 
 BMGROUP = """GROUP_NAME    HOSTS                     GROUP_ADMIN
 pd           cmp01 cmp02                ( - )
+"""
+
+BJOBUS_UF_FAIL = """Job <201>, Job Name <oom_case>, User <alice>, Project <demo>, Status <EXIT>, Queue <normal>, Command <make run>, Share group charged </alice>
+Mon Oct 26 17:43:07: Submitted from host <cmp01>, CWD <$HOME>, 2 Task(s), Requested Resources <span[hosts=1] rusage[mem=1000]>;
+Mon Oct 26 17:43:07: Started 2 Task(s) on Host(s) <2*cmp01>, Allocated 2 Slot(s) on Host(s) <2*cmp01>, Execution Home </home/alice>, Execution CWD </home/alice>;
+Mon Oct 26 20:00:00: Exited with exit code 2. The CPU time used is 90000.0 seconds.
+Mon Oct 26 20:00:00: TERM_MEMLIMIT: job killed after reaching LSF memory usage limit.
+
+ MEMORY USAGE:
+ MAX MEM: 1000 Mbytes;  AVG MEM: 900 Mbytes
+
+ RUNLIMIT
+ 1440.0 min of cmp01
+"""
+
+BJOBUS_UF_PEND = """Job <202>, Job Name <pend_case>, User <bob>, Project <demo>, Status <PEND>, Queue <normal>, Command <make run>, Share group charged </bob>
+Mon Oct 26 17:43:07: Submitted from host <cmp01>, CWD <$HOME>, 2 Task(s), Requested Resources <span[hosts=1] rusage[mem=123]>;
+
+ PENDING REASONS:
+ Not enough slots currently available
+"""
+
+BJOBUS_UF_PEND_MISSING_QUEUE = """Job <204>, Job Name <pend_missing_queue>, User <bob>, Project <demo>, Status <PEND>, Queue <missing_queue>, Command <make run>, Share group charged </bob>
+Mon Oct 26 17:43:07: Submitted from host <cmp01>, CWD <$HOME>, 2 Task(s), Requested Resources <span[hosts=1] rusage[mem=123]>;
+
+ PENDING REASONS:
+ Queue is not open
+"""
+
+BJOBUS_UF_SLOW = """Job <203>, Job Name <slow_case>, User <carol>, Project <demo>, Status <RUN>, Queue <normal>, Command <make run>, Share group charged </carol>
+Mon Oct 26 17:43:07: Submitted from host <cmp01>, CWD <$HOME>, 2 Task(s), Requested Resources <span[hosts=1] rusage[mem=123]>;
+Mon Oct 26 17:43:07: Started 2 Task(s) on Host(s) <2*cmp01>, Allocated 2 Slot(s) on Host(s) <2*cmp01>, Execution Home </home/carol>, Execution CWD </home/carol>;
+Mon Oct 26 17:46:17: Resource usage collected. The CPU time used is 13065 seconds. IDLE_FACTOR(cputime/runtime):   0.00; MEM: 2 Mbytes; SWAP: 238 Mbytes; NTHREAD: 4; PGID: 10643; PIDs: 10643 10644 10646;
+"""
+
+BADMIN = """LSF_UNIT_FOR_LIMITS=MB
+"""
+
+BHIST = """Job <101>, Job Name <regression_top>, User <alice>, Project <demo>, Queue <normal>, Command <make run>, Share group charged </alice>
+Mon Oct 26 17:43:07: Submitted from host <cmp01>, CWD <$HOME>, 2 Task(s), Requested Resources <span[hosts=1]>;
+Mon Oct 26 17:43:07: Dispatched 2 Task(s) on Host(s) <2*cmp01>, Allocated 2 Slot(s) on Host(s) <2*cmp01>;
+Mon Oct 26 17:46:17: Done successfully. The CPU time used is 13065 seconds.
+
+ MEMORY USAGE:
+ MAX MEM: 2 Mbytes;  AVG MEM: 2 Mbytes
+"""
+
+LMSTAT = """License server status: 27000@lic1
+    License file(s) on lic1: /opt/lic/lic1.dat:
+    lic1: license server UP (MASTER) v11.19
+
+Vendor daemon status (on lic1):
+   snpslmd: UP v11.19
+
+Users of PrimeTime:  (Total of 10 licenses issued;  Total of 1 license in use)
+    alice cmp01 dev01 (v2023.03) (lic1/27000 123), start Mon 10/27 10:00
 """
 
 BPEEK = "hello from job 101\n"
@@ -118,9 +208,11 @@ def make_fake_bin(bin_dir, scheduler='lsf'):
         'lshosts': LSHOSTS,
         'bmgroup': BMGROUP,
         'bpeek': BPEEK,
-        'bjobs': BJOBUS_W,
         'bhosts': BHOSTS_W,
         'bqueues': BQUEUES_W,
+        'bhist': BHIST,
+        'badmin': BADMIN,
+        'lmstat': LMSTAT,
     }
 
     for name, text in outputs.items():
@@ -148,6 +240,46 @@ cat <<'EOF'
 fi
 ''')
 
+    # bjobs -UF detail output for the live `job`/`--diagnose` commands,
+    # wide output otherwise. OpenLava's -UF format differs (job 305), so the
+    # per-job diagnose fixtures are only wired into the LSF/volclava branch.
+    bjobs_uf = BJOBUS_UF_OPENLAVA if scheduler == 'openlava' else BJOBUS_UF_LSF
+
+    if scheduler == 'openlava':
+        bjobs_uf_branch = '''cat <<'EOF'
+''' + bjobs_uf + '''EOF
+'''
+    else:
+        bjobs_uf_branch = '''case "$*" in
+*201*) cat <<'EOF'
+''' + BJOBUS_UF_FAIL + '''EOF
+;;
+*202*) cat <<'EOF'
+''' + BJOBUS_UF_PEND + '''EOF
+;;
+*204*) cat <<'EOF'
+''' + BJOBUS_UF_PEND_MISSING_QUEUE + '''EOF
+;;
+*5001*) cat <<'EOF'
+''' + BJOBUS_UF_ARRAY + '''EOF
+;;
+*203*) cat <<'EOF'
+''' + BJOBUS_UF_SLOW + '''EOF
+;;
+*) cat <<'EOF'
+''' + bjobs_uf + '''EOF
+;;
+esac
+'''
+
+    write_executable(os.path.join(bin_dir, 'bjobs'), '''#!/bin/bash
+if [[ "$*" == *"-UF"* ]]; then
+''' + bjobs_uf_branch + '''else
+cat <<'EOF'
+''' + BJOBUS_W + '''EOF
+fi
+''')
+
 
 def make_install_tree(root, scheduler='lsf'):
     """Build a temporary install tree usable by bmonitor_cli.
@@ -170,9 +302,8 @@ def make_install_tree(root, scheduler='lsf'):
     configs = {
         'config.py': f'db_path = "{os.path.join(install_dir, "db")}"\n',
         'config_lsf.py': 'db_path = ""\ncleanup_expire_days = {}\n',
-        'config_license.py': ('db_path = ""\nadministrators = "ALL"\n'
-                              'lmstat_path = "lmstat"\nlmstat_bsub_command = ""\n'
-                              'fresh_interval = 300\n'),
+        'config_license.py': ('db_path = ""\nlicense_administrators = "ALL"\n'
+                              'lmstat_path = "lmstat"\nlmstat_bsub_command = ""\n'),
         'config_run.py': 'db_path = ""\nparallel_timeout = 20\nmax_parallel = 32\n',
         'config_ai.py': 'db_path = ""\nai_api_base_url = ""\nai_api_key = ""\n',
     }

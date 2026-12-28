@@ -17,9 +17,9 @@ import getpass
 import datetime
 import html
 
-from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
-from PyQt5.QtGui import QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat, QTextBlockFormat, QTextImageFormat, QTextLength, QTextTableFormat, QColor, QFont
-from PyQt5.QtWidgets import QWidget, QGridLayout, QTextEdit, QPushButton, QMessageBox, QVBoxLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QSplitter, QTabWidget, QLineEdit, QFrame, QMenu, QAction, QApplication, QDialog
+from PyQt5.QtCore import Qt, QTimer, QUrl, QRectF, QSize, pyqtSignal
+from PyQt5.QtGui import QPainter, QPainterPath, QPen, QPixmap, QIcon, QTextCharFormat, QTextBlockFormat, QTextImageFormat, QTextLength, QTextTableFormat, QTextDocument, QColor, QFont
+from PyQt5.QtWidgets import QWidget, QGridLayout, QTextEdit, QPushButton, QMessageBox, QVBoxLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QSplitter, QTabWidget, QLineEdit, QFrame, QMenu, QAction, QApplication, QDialog, QGraphicsDropShadowEffect
 
 # QWebEngineView renders HTML reports inline (optional; falls back to browser if
 # absent). Disable GPU compositing to avoid "Xlib: sequence lost" on some X setups
@@ -48,17 +48,16 @@ if LSFMONITOR_INSTALL_PATH not in sys.path:
 from common import common
 from common import common_ai
 from common import common_config
-from common import common_db_path
 from common import common_pyqt5
-
 from gui.panel_base import PanelBase
-from gui.theme import PRIMARY, PRIMARY_BG, STATUS_RUN
+from gui.loading_card import ProgressCardDialog
+from gui.theme import PRIMARY, STATUS_RUN
 
 # config_lsf (db_path, lmstat_*), config_ai (ai_*) and config_license (lmstat_*)
 # Loaded by panel name so each config_* lives in its own sys.modules slot
-config_lsf = common_config.load_config('lsf')
-config_ai = common_config.load_config('ai')
-config_license = common_config.load_config('license')
+config_lsf = common_config.load_config_required('lsf')
+config_ai = common_config.load_config_required('ai')
+config_license = common_config.load_config_required('license')
 
 from gui.version import USER
 
@@ -128,7 +127,6 @@ class AiPanel(PanelBase):
         # AI state variables
         self.ai_thread = None
         self.ai_messages = []
-        self.ai_doc_chunks = {"chunks": [], "embeddings": None}
         self.ai_skills = []
         self.ai_configured = False
         self.dark_mode = getattr(args, 'dark_mode', False) if args else False
@@ -137,8 +135,8 @@ class AiPanel(PanelBase):
         self.build_ai_tab()
 
     def apply_entry_args(self, args):
-        """AI panel has no special entry args."""
-        pass
+        """No AI-specific filters; only honor the shared --tab selection."""
+        super().apply_entry_args(args)
 
     def cleanup(self):
         """Stop every background thread on application exit.
@@ -153,11 +151,6 @@ class AiPanel(PanelBase):
 
         for thread in list(getattr(self, '_analyze_threads', {}).values()):
             self._stop_thread(thread)
-
-        loader = getattr(self, '_doc_loader', None)
-
-        if loader is not None and loader.isRunning():
-            loader.wait(3000)
 
     @staticmethod
     def _stop_thread(thread):
@@ -199,6 +192,10 @@ class AiPanel(PanelBase):
         # Chat display area
         self.ai_tab_chat_text = QTextEdit(self.ai_tab)
         self.ai_tab_chat_text.setReadOnly(True)
+        # The tool-trace toggle is an <a href="ai-trace-toggle">. QTextEdit has
+        # no anchorClicked signal (that belongs to QTextBrowser), so the click
+        # is detected from the release event's position instead
+        self.ai_tab_chat_text.mouseReleaseEvent = self._chat_mouse_release_event
         # Custom context menu: Copy explicitly writes the selection to the
         # system clipboard (QClipboard.Clipboard mode = Ctrl+V target). The
         # default QTextEdit Copy can land in the X11 PRIMARY selection on some
@@ -212,90 +209,201 @@ class AiPanel(PanelBase):
         else:
             self.ai_tab_chat_text.setHtml(self._welcome_html())
 
-        # Input area (multi-line, Enter sends, Shift+Enter for newline)
+        # Input area: rounded card holding a borderless auto-grow input plus a
+        # bottom tool row (hint / Clear / round send button)
         self.ai_tab_input = AiInputBox(self.ai_tab)
-        self.ai_tab_input.setPlaceholderText('Ask AI about LSF jobs, cluster status, licenses ... (Enter to send, Shift+Enter for newline)')
-        self.ai_tab_input.setFixedHeight(60)
+        self.ai_tab_input.setPlaceholderText('Ask AI about LSF jobs, cluster status, licenses ...')
         self.ai_tab_input.send_requested.connect(self.ai_tab_send_message)
 
         if not self.ai_configured:
             self.ai_tab_input.setEnabled(False)
 
-        # Buttons (stacked vertically, matching input height)
-        ai_tab_send_button = QPushButton('Send', self.ai_tab)
-        ai_tab_send_button.setFixedHeight(28)
-        ai_tab_send_button.clicked.connect(self.ai_tab_send_message)
+        # Send button: a paper-plane style icon drawn with QPainter, so it reads
+        # clearly at 28px where a text arrow does not
+        self.ai_tab_send_button = QPushButton(self.ai_tab)
+        self.ai_tab_send_button.setObjectName('aiSendButton')
+        self.ai_tab_send_button.setToolTip('发送（Enter）')
+        self.ai_tab_send_button.setCursor(Qt.PointingHandCursor)
+        self.ai_tab_send_button.setFixedSize(28, 28)
+        self.ai_tab_send_button.setIcon(self._make_send_icon('#FFFFFF'))
+        self.ai_tab_send_button.setIconSize(QSize(16, 16))
+        self.ai_tab_send_button.clicked.connect(self.ai_tab_send_message)
+
+        # Stop button: shown only while the AI is responding
+        self.ai_tab_stop_button = QPushButton(self.ai_tab)
+        self.ai_tab_stop_button.setObjectName('aiStopButton')
+        self.ai_tab_stop_button.setToolTip('停止生成')
+        self.ai_tab_stop_button.setCursor(Qt.PointingHandCursor)
+        self.ai_tab_stop_button.setFixedSize(28, 28)
+        self.ai_tab_stop_button.setIcon(self._make_stop_icon())
+        self.ai_tab_stop_button.setIconSize(QSize(14, 14))
+        self.ai_tab_stop_button.clicked.connect(self.ai_tab_stop_generation)
+        self.ai_tab_stop_button.setVisible(False)
 
         ai_tab_clear_button = QPushButton('Clear', self.ai_tab)
-        ai_tab_clear_button.setFixedHeight(28)
+        ai_tab_clear_button.setObjectName('aiClearButton')
+        ai_tab_clear_button.setCursor(Qt.PointingHandCursor)
+        ai_tab_clear_button.setFixedHeight(24)
         ai_tab_clear_button.clicked.connect(self.ai_tab_clear_chat)
 
-        button_layout = QVBoxLayout()
-        button_layout.addWidget(ai_tab_send_button)
-        button_layout.addWidget(ai_tab_clear_button)
-        button_layout.setSpacing(4)
+        ai_tab_hint = QLabel('Enter 发送 · Shift+Enter 换行', self.ai_tab)
+        ai_tab_hint.setObjectName('aiInputHint')
+
+        tool_row = QHBoxLayout()
+        tool_row.setContentsMargins(0, 0, 0, 0)
+        tool_row.setSpacing(8)
+        tool_row.addWidget(ai_tab_hint)
+        tool_row.addStretch()
+        tool_row.addWidget(ai_tab_clear_button)
+        tool_row.addWidget(self.ai_tab_stop_button)
+        tool_row.addWidget(self.ai_tab_send_button)
+
+        input_card = QFrame(self.ai_tab)
+        input_card.setObjectName('aiInputCard')
+        input_card_layout = QVBoxLayout(input_card)
+        input_card_layout.setContentsMargins(12, 8, 10, 8)
+        input_card_layout.setSpacing(4)
+        input_card_layout.addWidget(self.ai_tab_input)
+        input_card_layout.addLayout(tool_row)
 
         # Layout
         ai_tab_grid = QGridLayout()
         ai_tab_grid.setContentsMargins(8, 8, 8, 8)
-        ai_tab_grid.setSpacing(6)
-        ai_tab_grid.addWidget(self.ai_tab_chat_text, 0, 0, 1, 2)
-        ai_tab_grid.addWidget(self.ai_tab_input, 1, 0)
-        ai_tab_grid.addLayout(button_layout, 1, 1)
-        ai_tab_grid.setColumnStretch(0, 10)
-        ai_tab_grid.setColumnStretch(1, 1)
+        ai_tab_grid.setSpacing(8)
+        ai_tab_grid.addWidget(self.ai_tab_chat_text, 0, 0)
+        ai_tab_grid.addWidget(input_card, 1, 0)
+        ai_tab_grid.setRowStretch(0, 1)
         self.ai_tab.setLayout(ai_tab_grid)
 
-        # Chat display + input box: light/dark canvas to match the active theme
-        # ai_panel previously hardcoded #FFFFFF so the whole panel stayed white in
-        # dark mode while the rest of the window went dark
+        # Message + input colours follow the active theme. ai_panel previously
+        # hardcoded #FFFFFF so the whole panel stayed white in dark mode while
+        # the rest of the window went dark
         if self.dark_mode:
             chat_bg = '#19232D'
             chat_border = '#3A4452'
-            input_bg = '#1E2A35'
-            input_border = '#3A4452'
+            card_bg = '#1E2A35'
+            card_border = '#3A4452'
+            card_focus_border = '#60A5FA'
             input_text = '#E6EAF0'
-            # AI message bubble + text colours for dark mode (black text on a white
-            # bubble is invisible in dark mode)
-            self._ai_bubble_bg = '#2A3744'
+            hint_text = '#6B7A8C'
+            clear_text = '#94A3B8'
+            clear_hover_bg = '#2A3744'
+            send_bg = '#2563EB'
+            send_hover_bg = '#3B82F6'
+            stop_bg = '#DC2626'
+            stop_hover_bg = '#EF4444'
+            self._ai_bubble_bg = None
             self._ai_text_color = '#E6EAF0'
-            # User message bubble: a dark blue-grey that sits on the dark canvas
-            # instead of the light-blue PRIMARY_BG, which read as a white block
-            self._user_bubble_bg = '#2A3D55'
+            self._user_bubble_bg = '#164E63'
+            self._user_bubble_border = '#0E7490'
             self._user_text_color = '#E6EAF0'
+            self._code_block_bg = '#0F172A'
+            self._code_block_border = '#3A4452'
+            self._code_block_text = '#E6EAF0'
         else:
             chat_bg = '#FFFFFF'
             chat_border = '#E5E9F0'
-            input_bg = '#FFFFFF'
-            input_border = '#CBD5E1'
+            card_bg = '#FFFFFF'
+            card_border = '#CBD5E1'
+            card_focus_border = PRIMARY
             input_text = '#0F172A'
-            self._ai_bubble_bg = '#F8FAFC'
-            self._ai_text_color = '#000000'
-            self._user_bubble_bg = PRIMARY_BG
+            hint_text = '#94A3B8'
+            clear_text = '#64748B'
+            clear_hover_bg = '#F1F5F9'
+            send_bg = PRIMARY
+            send_hover_bg = '#3B82F6'
+            stop_bg = '#DC2626'
+            stop_hover_bg = '#EF4444'
+            self._ai_bubble_bg = None
+            self._ai_text_color = '#1F2937'
+            self._user_bubble_bg = '#ECFEFF'
+            self._user_bubble_border = '#A5F3FC'
             self._user_text_color = '#0F172A'
+            self._code_block_bg = '#F1F5F9'
+            self._code_block_border = '#E2E8F0'
+            self._code_block_text = '#1F2937'
+
+        # Initialize the streaming state before the first message
+        self._init_streaming_state()
+
+        # The card carries the border, radius and shadow; the inner QTextEdit is
+        # borderless and transparent so the two read as one rounded surface.
+        # QGraphicsDropShadowEffect cannot be set from QSS, so it is applied in
+        # code below
+        input_card.setStyleSheet(f"""
+            QFrame#aiInputCard {{
+                background: {card_bg};
+                border: 1px solid {card_border};
+                border-radius: 16px;
+            }}
+            AiInputBox {{
+                background: transparent;
+                border: none;
+                padding: 4px 6px 0 6px;
+                color: {input_text};
+                selection-background-color: {card_focus_border};
+            }}
+            AiInputBox:focus {{
+                border: none;
+            }}
+            QLabel#aiInputHint {{
+                color: {hint_text};
+                font-size: 11px;
+                padding-left: 6px;
+            }}
+            QPushButton#aiClearButton {{
+                background: transparent;
+                border: none;
+                border-radius: 6px;
+                padding: 2px 8px;
+                color: {clear_text};
+            }}
+            QPushButton#aiClearButton:hover {{
+                background: {clear_hover_bg};
+            }}
+            QPushButton#aiSendButton {{
+                background: {send_bg};
+                border: none;
+                border-radius: 14px;
+            }}
+            QPushButton#aiSendButton:hover {{
+                background: {send_hover_bg};
+            }}
+            QPushButton#aiSendButton:disabled {{
+                background: {'#3A4452' if self.dark_mode else '#E2E8F0'};
+            }}
+            QPushButton#aiStopButton {{
+                background: {stop_bg};
+                border: none;
+                border-radius: 14px;
+            }}
+            QPushButton#aiStopButton:hover {{
+                background: {stop_hover_bg};
+            }}
+        """)
+
+        # Soft card shadow (QSS has no box-shadow)
+        shadow = QGraphicsDropShadowEffect(input_card)
+        shadow.setBlurRadius(24)
+        shadow.setOffset(0, 2)
+        shadow.setColor(QColor(15, 23, 42, 28 if not self.dark_mode else 120))
+        input_card.setGraphicsEffect(shadow)
 
         self.ai_tab_chat_text.setStyleSheet(f"""
             QTextEdit {{
                 background: {chat_bg};
                 border: 1px solid {chat_border};
-                border-radius: 6px;
-                padding: 6px;
+                border-radius: 12px;
+                padding: 8px;
+                font-size: 14px;
             }}
         """)
 
-        # Input box: rounded, soft border, focus accent
-        self.ai_tab_input.setStyleSheet(f"""
-            QTextEdit {{
-                background: {input_bg};
-                border: 1px solid {input_border};
-                border-radius: 6px;
-                padding: 8px 10px;
-                color: {input_text};
-            }}
-            QTextEdit:focus {{
-                border: 1px solid #2563EB;
-            }}
-        """)
+        # Line height has no QSS equivalent in QTextEdit. QTextDocument only
+        # applies it per block, so set it through the default block format
+        # renderer by walking blocks after content changes would be intrusive;
+        # instead rely on the font's natural leading plus the 14px size above
+        # and keep spacing at the block margins
 
         # Add to main_tab
         self.main_tab.addTab(self.ai_tab, 'AI')
@@ -306,26 +414,11 @@ class AiPanel(PanelBase):
         # Init conversation history
         self.ai_messages = [{"role": "system", "content": common_ai.SYSTEM_PROMPT + f"\n\nCurrent user: {USER}"}]
 
-        # AI data root: resolve via config_ai.db_path or fallback to config.py/ai
-        # RAG vectors live under this root; rag_builder writes into <root>/rag
         install_path = os.environ.get('LSFMONITOR_INSTALL_PATH', '.')
-
-        ai_db_root = common_db_path.resolve_db_path(config_ai, 'ai')
-
-        # Ensure the root exists (sticky, 1777) so rag_builder can write into it
-        common.create_dir(ai_db_root, 0o1777)
-
-        # Load AI documents (RAG vectors or keyword chunks) in background
-        common.bprint('Loading AI documents ...', date_format='%Y-%m-%d %H:%M:%S')
-        self.ai_doc_chunks = {"chunks": [], "embeddings": None}
-        docs_dir = os.path.join(ai_db_root, 'rag')
-        self._doc_loader = common_ai.DocLoaderThread(docs_dir)
-        self._doc_loader.finished_signal.connect(lambda doc_data: setattr(self, 'ai_doc_chunks', doc_data))
-        self._doc_loader.start()
 
         # Load skills
         common.bprint('Loading AI skills ...', date_format='%Y-%m-%d %H:%M:%S')
-        skills_dir = os.path.join(install_path, 'config', 'ai')
+        skills_dir = os.path.join(install_path, 'skills')
         self.ai_skills = common_ai.load_skills(skills_dir)
 
     def build_analyze_tab(self):
@@ -427,6 +520,15 @@ class AiPanel(PanelBase):
         else:
             bar.addStretch(1)
 
+        # Purge button: reports accumulate per user (no automatic cleanup), so
+        # let the owner drop stale ones on demand
+        purge_button = QPushButton('清理旧报告', action_frame)
+        purge_button.setFixedHeight(28)
+        purge_button.setToolTip('删除本用户该类别下超过指定天数的报告')
+        purge_button.clicked.connect(lambda _checked, k=kind: self._purge_old_reports(k))
+        bar.addSpacing(8)
+        bar.addWidget(purge_button)
+
         tab_layout.addWidget(action_frame)
 
         splitter = QSplitter(Qt.Horizontal, tab)
@@ -448,6 +550,7 @@ class AiPanel(PanelBase):
             'web': web_view,
             'input': input_widget,
             'button': button,
+            'purge': purge_button,
         }
 
         return tab
@@ -519,14 +622,94 @@ class AiPanel(PanelBase):
         if not os.path.isdir(report_dir):
             return []
 
-        files = [f for f in os.listdir(report_dir) if f.endswith('.html')]
+        try:
+            names = os.listdir(report_dir)
+        except OSError:
+            return []
 
-        return sorted(files, key=lambda f: os.path.getmtime(os.path.join(report_dir, f)), reverse=True)
+        stamped = []
+
+        for name in names:
+            path = os.path.join(report_dir, name)
+
+            # Skip symlinks: never render a link that could point at an
+            # arbitrary file inside the embedded browser
+            if not name.endswith('.html') or os.path.islink(path):
+                continue
+
+            try:
+                stamped.append((os.path.getmtime(path), name))
+            except OSError:
+                # A concurrent delete (e.g. the purge button) may remove the
+                # file between listdir and stat; skipping keeps the Qt slot
+                # from aborting the GUI
+                continue
+
+        stamped.sort(key=lambda entry: entry[0], reverse=True)
+
+        return [name for (_, name) in stamped]
+
+    def _purge_old_reports(self, kind):
+        """Delete this user's reports of a kind older than N days (default 30).
+
+        Reports accumulate with no automatic cleanup, so this gives the owner
+        an on-demand way to drop stale ones. Only touches the caller's own
+        owner-only directory, so nothing else can be affected.
+        """
+        from PyQt5.QtWidgets import QInputDialog
+
+        cfg = _ANALYZE_TAB_CONFIG_DICT[kind]
+        days, ok = QInputDialog.getInt(self, '清理旧报告',
+                                       f'删除超过多少天的{cfg["title"]}报告（天）：', 30, 1, 3650)
+
+        if not ok:
+            return
+
+        report_dir = common_ai.resolve_report_dir(kind, cluster=self.context.cluster or '')
+        cutoff = time.time() - days * 86400
+        stale = []
+
+        for name in self._list_report_files(report_dir):
+            path = os.path.join(report_dir, name)
+
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    stale.append(path)
+            except OSError:
+                continue
+
+        if not stale:
+            QMessageBox.information(self, '清理旧报告', f'没有超过 {days} 天的报告。')
+
+            return
+
+        reply = QMessageBox.question(self, '清理旧报告',
+                                     f'将删除 {len(stale)} 份超过 {days} 天的报告，是否继续？',
+                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+
+        if reply != QMessageBox.Yes:
+            return
+
+        failed = 0
+
+        for path in stale:
+            try:
+                os.remove(path)
+            except OSError:
+                failed += 1
+
+        self.load_analyze_reports()
+        result = f'已删除 {len(stale) - failed} 份报告。'
+
+        if failed:
+            result += f'\n{failed} 份删除失败（可能已被占用或无权限）。'
+
+        QMessageBox.information(self, '清理旧报告', result)
 
     def load_analyze_reports(self):
-        """Scan <ai_db_path>/ai_report/<kind>/ for *.html and fill each sub-tab list."""
+        """Scan <ai_db_path>/ai_report/<owner>/<kind>/ for *.html and fill each sub-tab list."""
         for kind, view in self._analyze_views.items():
-            report_dir = common_ai.resolve_report_dir(kind)
+            report_dir = common_ai.resolve_report_dir(kind, cluster=self.context.cluster or '')
             reports = self._list_report_files(report_dir)
 
             list_widget = view['list']
@@ -572,9 +755,12 @@ class AiPanel(PanelBase):
 
         report_path = item.data(Qt.UserRole)
 
-        if not (report_path and os.path.isfile(report_path)):
+        if not (report_path and os.path.isfile(report_path)) or os.path.islink(report_path):
             return
 
+        # The report dir is owner-only (0o700), so every listed file is ours;
+        # render it in the embedded browser, or show the fallback path when
+        # WebEngine is unavailable
         if HAS_WEBENGINE:
             view['web'].load(QUrl.fromLocalFile(report_path))
         else:
@@ -582,28 +768,38 @@ class AiPanel(PanelBase):
             view['web']._open_button.setEnabled(True)
 
     def _report_context_menu(self, kind, list_widget, pos):
-        """Right-click menu on a report list item: Delete / Rename."""
+        """Right-click menu on a report list item: Open / Delete / Rename."""
         item = list_widget.itemAt(pos)
 
         if item is None:
             return
 
+        report_path = item.data(Qt.UserRole) or ''
         menu = QMenu(list_widget)
 
+        # The menu runs a nested event loop (exec_) in which an analyze thread
+        # may finish and reload the list (clear() destroys every QListWidgetItem).
+        # Capture the path up front and re-resolve the item on trigger instead of
+        # touching a possibly-deleted C++ object, which aborts the process.
+        open_action = QAction('用浏览器打开', menu)
+        open_action.triggered.connect(lambda _, path=report_path: self._open_in_browser(path))
+        menu.addAction(open_action)
+        menu.addSeparator()
+
         rename_action = QAction('Rename', menu)
-        rename_action.triggered.connect(lambda _, it=item, k=kind, lw=list_widget: self._rename_report(k, lw, it))
+        rename_action.triggered.connect(
+            lambda _, k=kind, lw=list_widget, path=report_path: self._rename_report(k, lw, path))
         menu.addAction(rename_action)
 
         delete_action = QAction('Delete', menu)
-        delete_action.triggered.connect(lambda _, it=item, k=kind, lw=list_widget: self._delete_report(k, lw, it))
+        delete_action.triggered.connect(
+            lambda _, k=kind, lw=list_widget, path=report_path: self._delete_report(k, lw, path))
         menu.addAction(delete_action)
 
         menu.exec_(list_widget.viewport().mapToGlobal(pos))
 
-    def _delete_report(self, kind, list_widget, item):
+    def _delete_report(self, kind, list_widget, report_path):
         """Delete a report file and remove it from the list."""
-        report_path = item.data(Qt.UserRole)
-
         if not report_path or not os.path.isfile(report_path):
             return
 
@@ -625,15 +821,12 @@ class AiPanel(PanelBase):
 
             return
 
-        # Remove from list and refresh
-        row = list_widget.row(item)
-        list_widget.takeItem(row)
+        # The list may have been reloaded under an open menu; just refresh it
+        # rather than touching a possibly-deleted item.
         self.load_analyze_reports()
 
-    def _rename_report(self, kind, list_widget, item):
-        """Rename a report file and update the list item display + path."""
-        report_path = item.data(Qt.UserRole)
-
+    def _rename_report(self, kind, list_widget, report_path):
+        """Rename a report file and refresh the list."""
         if not report_path or not os.path.isfile(report_path):
             return
 
@@ -665,9 +858,7 @@ class AiPanel(PanelBase):
 
             return
 
-        # Update item display + stored path, then refresh web
-        item.setText(new_name.replace('.html', ''))
-        item.setData(Qt.UserRole, new_path)
+        # Refresh the list; the renamed file appears under its new name.
         self.load_analyze_reports()
 
     def _ensure_input_completer(self, kind):
@@ -778,6 +969,70 @@ class AiPanel(PanelBase):
 
         menu.exec_(self.ai_tab_chat_text.viewport().mapToGlobal(pos))
 
+    @staticmethod
+    def _make_send_icon(color):
+        """Paper-plane send icon: a filled triangle pointing up-right."""
+        size = 32
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.transparent)
+
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        path = QPainterPath()
+        path.moveTo(6, 16)
+        path.lineTo(26, 6)
+        path.lineTo(18, 26)
+        path.lineTo(14, 19)
+        path.closeSubpath()
+
+        painter.setBrush(QColor(color))
+        painter.setPen(Qt.NoPen)
+        painter.drawPath(path)
+        painter.end()
+
+        return QIcon(pixmap)
+
+    @staticmethod
+    def _make_stop_icon():
+        """Stop icon: a filled rounded square."""
+        size = 32
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.transparent)
+
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setBrush(QColor('#FFFFFF'))
+        painter.setPen(Qt.NoPen)
+        painter.drawRoundedRect(QRectF(9, 9, 14, 14), 3, 3)
+        painter.end()
+
+        return QIcon(pixmap)
+
+    def ai_tab_stop_generation(self):
+        """User asked to abort the current answer; keep what already streamed."""
+        thread = getattr(self, 'ai_thread', None)
+
+        if thread is None or not thread.isRunning():
+            return
+
+        self._ai_turn_had_error = True
+        self._ai_remove_thinking_if_any()
+        self._release_ai_thread()
+        self._set_busy_state(False)
+
+        self.ai_tab_on_error('已停止生成', is_abort=True)
+
+    def _ai_remove_thinking_if_any(self):
+        """Clear the Thinking placeholder if it is still on screen."""
+        if getattr(self, '_ai_first_token', False):
+            self._ai_tab_remove_thinking()
+
+    def _set_busy_state(self, busy):
+        """Toggle Send / Stop buttons to reflect whether the AI is working."""
+        self.ai_tab_send_button.setVisible(not busy)
+        self.ai_tab_stop_button.setVisible(busy)
+
     def _copy_chat_selection(self):
         """Copy the chat selection to the system clipboard (Ctrl+V target)."""
         cursor = self.ai_tab_chat_text.textCursor()
@@ -798,7 +1053,13 @@ class AiPanel(PanelBase):
         QApplication.clipboard().setText(text)
 
     def _create_chat_avatars(self):
-        """Create user (person) and AI (robot) avatar icons with QPainter."""
+        """Create the user and AI avatar icons.
+
+        The user avatar is a disc carrying the first letter of the login name.
+        The AI avatar is a minimal robot head: a rounded square, two eyes and a
+        short antenna — three shapes only, so it stays crisp at 26px where a
+        detailed figure (mouth, chin, cheeks) fuses into noise.
+        """
         size = 32
         doc = self.ai_tab_chat_text.document()
 
@@ -806,40 +1067,51 @@ class AiPanel(PanelBase):
         clip = QPainterPath()
         clip.addEllipse(0, 0, size, size)
 
-        # ---- User avatar: blue circle, white person silhouette ----
+        # ---- User avatar: blue disc, white initial ----
         user_pm = QPixmap(size, size)
         user_pm.fill(Qt.transparent)
-        p = QPainter(user_pm)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setClipPath(clip)
-        p.fillRect(0, 0, size, size, QColor(PRIMARY))
-        p.setBrush(QColor('#FFFFFF'))
-        p.setPen(Qt.NoPen)
-        p.drawEllipse(10, 3, 12, 12)
-        p.drawEllipse(4, 17, 24, 22)
-        p.end()
 
-        # ---- AI avatar: green circle, white robot face ----
+        painter = QPainter(user_pm)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setClipPath(clip)
+        painter.fillRect(0, 0, size, size, QColor(PRIMARY))
+        painter.setPen(QColor('#FFFFFF'))
+        font = painter.font()
+        font.setPixelSize(16)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(user_pm.rect(), Qt.AlignCenter, (USER or 'U').strip()[:1].upper())
+        painter.end()
+
+        # ---- AI avatar: green disc, white robot head ----
         ai_pm = QPixmap(size, size)
         ai_pm.fill(Qt.transparent)
-        p = QPainter(ai_pm)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setClipPath(clip)
-        p.fillRect(0, 0, size, size, QColor(STATUS_RUN))
-        p.setBrush(QColor('#FFFFFF'))
-        p.setPen(Qt.NoPen)
-        p.drawRoundedRect(6, 7, 20, 14, 3, 3)
-        p.setBrush(QColor(STATUS_RUN))
-        p.drawRoundedRect(9, 10, 5, 5, 1, 1)
-        p.drawRoundedRect(18, 10, 5, 5, 1, 1)
-        p.drawRect(11, 17, 10, 2)
-        p.setPen(QPen(QColor('#FFFFFF'), 2))
-        p.drawLine(16, 7, 16, 3)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor('#FFFFFF'))
-        p.drawEllipse(14, 0, 4, 4)
-        p.drawRoundedRect(9, 23, 14, 7, 2, 2)
-        p.end()
+
+        painter = QPainter(ai_pm)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setClipPath(clip)
+        painter.fillRect(0, 0, size, size, QColor(STATUS_RUN))
+
+        # Head
+        painter.setBrush(QColor('#FFFFFF'))
+        painter.setPen(Qt.NoPen)
+        painter.drawRoundedRect(QRectF(7, 11, 18, 14), 4.5, 4.5)
+
+        # Two antennae, angled outward like a snail's eyestalks — reads better
+        # than a single centred mast at small sizes
+        painter.setPen(QPen(QColor('#FFFFFF'), 1.8, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(12, 12, 9, 7)
+        painter.drawLine(20, 12, 23, 7)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor('#FFFFFF'))
+        painter.drawEllipse(QRectF(7.2, 4.5, 3.5, 3.5))
+        painter.drawEllipse(QRectF(21.3, 4.5, 3.5, 3.5))
+
+        # Eyes
+        painter.setBrush(QColor(STATUS_RUN))
+        painter.drawEllipse(QRectF(11.5, 16, 3.5, 3.5))
+        painter.drawEllipse(QRectF(17, 16, 3.5, 3.5))
+        painter.end()
 
         doc.addResource(2, QUrl("user_avatar"), user_pm)
         doc.addResource(2, QUrl("ai_avatar"), ai_pm)
@@ -881,18 +1153,23 @@ class AiPanel(PanelBase):
         # otherwise render unreadable text on the bubble
         user_html = html.escape(user_text).replace('\n', '<br>')
         self.ai_tab_chat_text.append(
-            f'<table width="100%" cellspacing="0" cellpadding="0"><tr>'
-            f'<td width="15%"></td>'
-            f'<td style="background-color:{self._user_bubble_bg}; color:{self._user_text_color}; padding:10px 14px; -qt-block-indent:0;">'
-            f'{user_html}</td>'
-            f'<td width="42" valign="top" style="padding:2px 0 0 6px;">'
-            f'<img src="user_avatar" width="32" height="32"></td>'
+            f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:14px;"><tr>'
+            f'<td width="20%"></td>'
+            f'<td align="right" style="padding-right:6px;">'
+            f'<table cellspacing="0" cellpadding="0" style="background-color:{self._user_bubble_bg}; '
+            f'border:1px solid {self._user_bubble_border}; border-radius:8px;">'
+            f'<tr><td style="padding:8px 12px; -qt-block-indent:0;">'
+            f'<span style="color:{self._user_text_color};">{user_html}</span></td></tr></table>'
+            f'</td>'
+            f'<td width="36" valign="top" style="padding:2px 0 0 0;">'
+            f'<img src="user_avatar" width="26" height="26"></td>'
             f'</tr></table>'
         )
         self.ai_tab_input.clear()
 
         # Track timing and tool calls for the current question
         self._ai_send_time = time.time()
+        self._ai_chat_cleared = False
 
         self._current_ai_question = user_text
         self._current_ai_tool_calls = []
@@ -926,12 +1203,11 @@ class AiPanel(PanelBase):
 
         # Insert the AI avatar + "Thinking." placeholder and prepare the
         # streaming cell
+        self._ai_first_block_of_turn = True
+        self._ai_turn_had_error = False
         self._ai_tab_start_ai_block()
 
         # Start AI thread
-        embedding_model = config_ai.ai_embedding_model_name if hasattr(config_ai, 'ai_embedding_model_name') else ''
-        embedding_api_base_url = config_ai.ai_embedding_api_base_url if hasattr(config_ai, 'ai_embedding_api_base_url') else ''
-        embedding_api_key = config_ai.ai_embedding_api_key if hasattr(config_ai, 'ai_embedding_api_key') else ''
         self.ai_thread = common_ai.AiChatThread(
             api_base_url=config_ai.ai_api_base_url,
             api_key=config_ai.ai_api_key,
@@ -942,11 +1218,7 @@ class AiPanel(PanelBase):
             lmstat_path=lmstat_path,
             lmstat_bsub_command=lmstat_bsub_command,
             dangerous_commands=dangerous_commands,
-            doc_chunks=self.ai_doc_chunks,
             skills=self.ai_skills,
-            embedding_model=embedding_model,
-            embedding_api_base_url=embedding_api_base_url,
-            embedding_api_key=embedding_api_key,
             debug=False
         )
         self.ai_thread.token_received.connect(self.ai_tab_on_token)
@@ -958,23 +1230,43 @@ class AiPanel(PanelBase):
         self.ai_thread.status_signal.connect(self.ai_tab_on_status)
         self.ai_thread.sources_signal.connect(self.ai_tab_on_sources)
         self._ai_sources = {}
+        # Collect the streamed text so on_finished can re-render the block as
+        # Markdown (QTextCursor has no incremental markdown inserter in Qt5)
+        self._ai_streamed_text = []
+        self._set_busy_state(True)
         self.ai_thread.start()
 
     def _ai_tab_start_ai_block(self):
         """Insert robot avatar with animated 'Thinking...' placeholder, set block format for streaming."""
         cursor = self.ai_tab_chat_text.textCursor()
         cursor.movePosition(cursor.End)
+        block_start_pos = cursor.position()
 
-        # Two-column table: left=avatar, right=gray message area (mirrors user HTML table)
+        # Track block positions: the first block of a turn anchors where the
+        # turn began; every block updates the latest start position. When the
+        # final answer arrives, _ai_tab_flush_intermediate_blocks removes
+        # everything between the two (the reasoning streamed between tool
+        # calls), keeping only the final block
+        is_first_block = getattr(self, '_ai_first_block_of_turn', True)
+
+        if is_first_block:
+            self._ai_turn_start_pos = block_start_pos
+            self._ai_first_block_of_turn = False
+
+        self._ai_last_block_start_pos = block_start_pos
+
+        # Two-column table: left=avatar, right=message area (mirrors user HTML table)
         table_fmt = QTextTableFormat()
         table_fmt.setBorder(0)
         table_fmt.setCellPadding(6)
         table_fmt.setCellSpacing(0)
-        table_fmt.setTopMargin(6)
+        # A wider gap before a turn than between the blocks of one turn, so
+        # consecutive messages read as a group
+        table_fmt.setTopMargin(14 if is_first_block else 6)
         table_fmt.setBottomMargin(4)
         table_fmt.setRightMargin(80)
         table_fmt.setColumnWidthConstraints([
-            QTextLength(QTextLength.FixedLength, 42),
+            QTextLength(QTextLength.FixedLength, 36),
             QTextLength(QTextLength.PercentageLength, 100),
         ])
         table = cursor.insertTable(1, 2, table_fmt)
@@ -983,15 +1275,18 @@ class AiPanel(PanelBase):
         avatar_cursor = table.cellAt(0, 0).firstCursorPosition()
         img_fmt = QTextImageFormat()
         img_fmt.setName("ai_avatar")
-        img_fmt.setWidth(32)
-        img_fmt.setHeight(32)
+        img_fmt.setWidth(26)
+        img_fmt.setHeight(26)
         avatar_cursor.insertImage(img_fmt)
 
-        # Right cell: soft gray-blue message bubble (matches theme BG_TABLE_ALT)
+        # Right cell: message area. No bubble fill for the AI side (ICMate
+        # style: assistant text sits directly on the canvas)
         self._ai_msg_cell = table.cellAt(0, 1)
-        cell_fmt = self._ai_msg_cell.format()
-        cell_fmt.setBackground(QColor(self._ai_bubble_bg))
-        self._ai_msg_cell.setFormat(cell_fmt)
+
+        if self._ai_bubble_bg:
+            cell_fmt = self._ai_msg_cell.format()
+            cell_fmt.setBackground(QColor(self._ai_bubble_bg))
+            self._ai_msg_cell.setFormat(cell_fmt)
 
         cursor = self._ai_msg_cell.firstCursorPosition()
 
@@ -1012,9 +1307,11 @@ class AiPanel(PanelBase):
 
         self._ai_thinking_timer.start(500)
 
-        # Normal text format for streaming content
+        # Normal text format for streaming content (13px matches the welcome
+        # page; the QTextEdit QSS default of 14px looks oversized here)
         self._ai_text_fmt = QTextCharFormat()
         self._ai_text_fmt.setForeground(QColor(self._ai_text_color))
+        self._ai_text_fmt.setFontPointSize(13 * 72 / 96)
 
         self.ai_tab_chat_text.setTextCursor(cursor)
         self.ai_tab_chat_text.ensureCursorVisible()
@@ -1028,7 +1325,7 @@ class AiPanel(PanelBase):
         return self.ai_tab_chat_text.document().characterCount() - 1
 
     def _ai_tab_animate_thinking(self):
-        """Cycle dots on status text: Thinking. -> Thinking.. -> Thinking..."""
+        """Cycle dots on the status text: Thinking. -> Thinking.. -> Thinking..."""
         if not self._ai_first_token:
             self._ai_thinking_timer.stop()
             return
@@ -1072,9 +1369,48 @@ class AiPanel(PanelBase):
         cursor.removeSelectedText()
         self.ai_tab_chat_text.setTextCursor(cursor)
 
+    def _ai_tab_flush_intermediate_blocks(self):
+        """Remove this turn's intermediate AI blocks once the answer is final.
+
+        Tool-call rounds each start their own block; the text streamed between
+        them is working state, so when the final block completes, everything
+        from the turn's first block up to (not including) the final block is
+        flushed from the chat.
+        """
+        # An error turn keeps its streamed blocks: they are the troubleshooting
+        # evidence (which tool call ran, what the model said before failing).
+        if getattr(self, '_ai_turn_had_error', False):
+            return
+
+        start = getattr(self, '_ai_turn_start_pos', -1)
+        end = getattr(self, '_ai_last_block_start_pos', -1)
+
+        if start < 0 or end <= start:
+            return
+
+        doc_length = self.ai_tab_chat_text.document().characterCount()
+
+        if end >= doc_length:
+            return
+
+        cursor = self.ai_tab_chat_text.textCursor()
+        cursor.setPosition(start)
+        cursor.setPosition(end, cursor.KeepAnchor)
+        cursor.removeSelectedText()
+        self.ai_tab_chat_text.setTextCursor(cursor)
+
     def ai_tab_on_token(self, token):
         """Append a single token to the chat display (streaming)."""
+        if getattr(self, '_ai_chat_cleared', False):
+            return
+
         self._ai_tab_remove_thinking()
+
+        if not hasattr(self, '_ai_streamed_text'):
+            self._ai_streamed_text = []
+
+        self._ai_streamed_text.append(token)
+
         cursor = self._ai_msg_cell.lastCursorPosition() if hasattr(self, '_ai_msg_cell') and self._ai_msg_cell else self.ai_tab_chat_text.textCursor()
         cursor.insertText(token, self._ai_text_fmt)
         self.ai_tab_chat_text.setTextCursor(cursor)
@@ -1097,10 +1433,15 @@ class AiPanel(PanelBase):
 
     def ai_tab_on_tool_result(self, tool_name, result):
         """Tool call finished - start a new AI block for the response."""
+        if getattr(self, '_ai_chat_cleared', False):
+            return
 
         # Update the latest tool call with its result
         if self._current_ai_tool_calls:
             self._current_ai_tool_calls[-1]['result'] = result[:1000]
+
+        # The caret belongs to the block that just ended; drop it before the
+        # next block re-anchors _ai_msg_cell
 
         # Start new AI block (shows Thinking... while API processes tool results)
         self._ai_tab_start_ai_block()
@@ -1109,74 +1450,312 @@ class AiPanel(PanelBase):
         """Store sources dict emitted by AiChatThread."""
         self._ai_sources = sources
 
-    def _ai_tab_render_sources(self, rag_sources, skills):
-        """Append a sources block at the bottom of the current AI message cell."""
-        if not hasattr(self, '_ai_msg_cell') or not self._ai_msg_cell:
+    def _ai_muted_color(self):
+        """Grey used for meta lines (tool trace / sources / timing)."""
+        return '#6B7A8C' if self.dark_mode else '#94A3B8'
+
+    # Tool name -> Chinese label shown in the trace
+    _TOOL_LABELS = {
+        'run_command': '执行命令',
+        'query_job_history': '查询历史作业',
+        'query_license_info': '查询 License',
+        'trace_process': '追踪作业进程',
+    }
+
+    def _ai_tool_label(self, name):
+        """Human-readable label for a tool name."""
+        return self._TOOL_LABELS.get(name, name)
+
+    def _ai_render_trace_toggle(self):
+        """Insert the collapsible 'thinking' toggle above the answer.
+
+        Tools run before the answer is written, so the toggle belongs above
+        it. It is inserted at the turn's first block, which is where the
+        answer starts once the intermediate blocks have been flushed.
+
+        Each turn gets its own href and its own state entry, so clicking an
+        older toggle expands/collapses that turn instead of the newest one.
+        """
+        calls = getattr(self, '_current_ai_tool_calls', []) or []
+
+        if not calls:
             return
 
-        cursor = self._ai_msg_cell.lastCursorPosition()
+        muted = self._ai_muted_color()
+        self._ai_trace_seq = getattr(self, '_ai_trace_seq', 0) + 1
+        turn_id = str(self._ai_trace_seq)
+        toggle = (
+            f'<a href="ai-trace-toggle:{turn_id}" style="color:{muted}; text-decoration:none;">'
+            f'▾ 思考过程（{len(calls)} 步）</a>'
+        )
 
-        # Separator line
-        cursor.insertBlock()
-        sep_fmt = QTextCharFormat()
-        sep_fmt.setForeground(QColor('#AAAAAA'))
-        sep_fmt.setFontPointSize(8)
-        cursor.insertText('─' * 40, sep_fmt)
+        start = getattr(self, '_ai_turn_start_pos', -1)
+        doc_length = self.ai_tab_chat_text.document().characterCount()
 
-        # "Sources:" label
-        cursor.insertBlock()
-        label_fmt = QTextCharFormat()
-        label_fmt.setForeground(QColor('#666666'))
-        label_fmt.setFontPointSize(9)
-        label_fmt.setFontItalic(True)
-        cursor.insertText('Sources:', label_fmt)
+        if start < 0 or start >= doc_length:
+            return
 
-        # Item format
-        item_fmt = QTextCharFormat()
-        item_fmt.setForeground(QColor('#888888'))
-        item_fmt.setFontPointSize(8)
-        item_fmt.setFontItalic(True)
+        cursor = self.ai_tab_chat_text.textCursor()
+        cursor.setPosition(start)
+        cursor.insertHtml(f'<span style="color:{muted}; font-size:11px;">{toggle}</span>')
+        cursor.insertBlock(QTextBlockFormat())
 
-        # RAG sources (deduplicated by source+page)
-        seen = set()
+        # Everything after this point is the answer; remember it as the anchor
+        # the detail block expands from
+        self._ai_turn_start_pos = start
+        self._ai_traces[turn_id] = {
+            'detail': self._build_trace_detail(calls),
+            'anchor': cursor.position(),
+            'expanded': False,
+            'block_start': -1,
+            'block_end': -1,
+        }
 
-        for meta in rag_sources:
-            source = meta.get('source', '')
-            page = meta.get('page', '')
-            key = (source, str(page))
+    def _ai_render_sources(self, skills):
+        """Append the sources line under the answer."""
+        if not skills:
+            return
 
-            if key in seen or not source:
+        muted = self._ai_muted_color()
+        line = html.escape('Sources: ' + ' · '.join(skills))
+
+        cursor = self.ai_tab_chat_text.textCursor()
+        cursor.movePosition(cursor.End)
+        cursor.insertBlock(QTextBlockFormat())
+        cursor.insertHtml(f'<span style="color:{muted}; font-size:11px;">{line}</span>')
+        self.ai_tab_chat_text.setTextCursor(cursor)
+
+    def _build_trace_detail(self, calls):
+        """Build the collapsible detail text for one turn's tool calls."""
+        if not calls:
+            return ''
+
+        lines = []
+
+        for index, call in enumerate(calls, 1):
+            label = self._ai_tool_label(call.get('name', ''))
+            args = (call.get('args') or '').strip().replace('\n', ' ')
+            result = (call.get('result') or '').strip()
+
+            lines.append(f'{index}. {label}：{args}')
+
+            if result:
+                summary = result.split('\n')[0][:120]
+                lines.append(f'   → {summary}')
+
+        return '\n'.join(lines)
+
+    def _chat_mouse_release_event(self, event):
+        """Toggle the tool-trace block when its link is clicked.
+
+        QTextEdit lacks anchorClicked, so the anchor under the mouse is read
+        from the character format at the release position.
+        """
+        cursor = self.ai_tab_chat_text.cursorForPosition(event.pos())
+        fmt = cursor.charFormat()
+        href = fmt.anchorHref() if fmt.isAnchor() else ''
+
+        if event.button() == Qt.LeftButton and href.startswith('ai-trace-toggle:'):
+            turn_id = href.split(':', 1)[1]
+            state = self._ai_traces.get(turn_id)
+
+            if state:
+                if state['expanded']:
+                    self._remove_trace_block(turn_id)
+                else:
+                    self._insert_trace_block(turn_id)
+
+                return
+
+        # Preserve the normal selection / cursor behaviour for other clicks
+        QTextEdit.mouseReleaseEvent(self.ai_tab_chat_text, event)
+
+    def _shift_trace_anchors(self, from_pos, delta, skip_turn=None):
+        """Move every later turn's anchor by delta after an insert/remove."""
+        for turn_id, state in self._ai_traces.items():
+            if turn_id == skip_turn:
                 continue
 
-            seen.add(key)
-            cursor.insertBlock()
-            text = f'  · {source}'
+            if state['anchor'] > from_pos:
+                state['anchor'] += delta
 
-            if page:
-                text += f' (p.{page})'
+    def _insert_trace_block(self, turn_id):
+        """Expand the detail directly under the toggle, above the answer."""
+        state = self._ai_traces.get(turn_id)
+        detail = state['detail'] if state else ''
 
-            cursor.insertText(text, item_fmt)
+        if not detail:
+            return
 
-        # Skill sources
-        for skill_name in skills:
-            cursor.insertBlock()
-            cursor.insertText(f'  · Skill: {skill_name}', item_fmt)
+        anchor = state['anchor']
+        doc_length = self.ai_tab_chat_text.document().characterCount()
 
+        if anchor < 0 or anchor > doc_length:
+            return
+
+        muted = self._ai_muted_color()
+        cursor = self.ai_tab_chat_text.textCursor()
+        cursor.setPosition(anchor)
+        start = cursor.position()
+
+        # Insert a block per detail line, then one more so the answer keeps
+        # its own paragraph instead of running on from the last detail line
+        for line in detail.split('\n'):
+            cursor.insertBlock(QTextBlockFormat())
+            cursor.insertHtml(f'<span style="color:{muted}; font-size:11px; font-family:monospace;">{html.escape(line)}</span>')
+
+        cursor.insertBlock(QTextBlockFormat())
+
+        state['block_start'] = start
+        state['block_end'] = cursor.position()
+        inserted = state['block_end'] - start
+
+        # The answer shifted down by the inserted lines; move the anchor so a
+        # collapse followed by another expand still inserts in the right place
+        state['anchor'] = state['block_end']
+        state['expanded'] = True
+        self._shift_trace_anchors(start, inserted, skip_turn=turn_id)
+
+        self.ai_tab_chat_text.setTextCursor(cursor)
+        self.ai_tab_chat_text.ensureCursorVisible()
+
+    def _remove_trace_block(self, turn_id):
+        """Collapse the detail again."""
+        state = self._ai_traces.get(turn_id)
+
+        if not state:
+            return
+
+        start = state['block_start']
+        end = state['block_end']
+
+        if start >= 0 and end > start:
+            doc_length = self.ai_tab_chat_text.document().characterCount()
+
+            if end < doc_length:
+                cursor = self.ai_tab_chat_text.textCursor()
+                cursor.setPosition(start)
+                cursor.setPosition(end, cursor.KeepAnchor)
+                cursor.removeSelectedText()
+
+                # The answer moved back up; keep the expand anchor in step
+                state['anchor'] = start
+                self._shift_trace_anchors(start, -(end - start), skip_turn=turn_id)
+
+        state['expanded'] = False
+        state['block_start'] = -1
+        state['block_end'] = -1
+
+    def _markdown_to_html(self, markdown_text):
+        """Render markdown to an HTML fragment for QTextEdit.
+
+        QTextDocument.setMarkdown handles bold/italic/lists/tables/quotes but
+        drops fenced code blocks down to plain paragraphs, so those are split
+        off first and re-wrapped as <pre> after the rest is rendered.
+        """
+        fenced_re = re.compile(r'```([A-Za-z0-9_+-]*)\n(.*?)```', re.S)
+        # MarkdownNoHTML stops HTML syntax but not the ![alt](src) syntax,
+        # which still creates an <img> and lets a file:// src load a local
+        # file. Stash those and render the raw text instead.
+        image_re = re.compile(r'!\[([^\]]*)\]\(([^)\s]*)\)')
+        placeholders = {}
+
+        def _stash(match):
+            # Use a plain-ASCII marker: NUL bytes are dropped by setMarkdown
+            key = f'QCODEBLOCK{len(placeholders)}X'
+            placeholders[key] = (match.group(1), match.group(2))
+            return key
+
+        text, _count = fenced_re.subn(_stash, markdown_text)
+        text, _image_count = image_re.subn(lambda match: match.group(0).replace('![', '!\\['), text)
+
+        doc = QTextDocument()
+        # MarkdownNoHTML: inline HTML in the answer must not be parsed. Without
+        # it a placeholder like <jobid> is swallowed by setMarkdown and an
+        # <img src="file:///..."> from the model would be loaded.
+        doc.setMarkdown(text, QTextDocument.MarkdownFeature(
+            QTextDocument.MarkdownDialectGitHub | QTextDocument.MarkdownNoHTML))
+
+        html_out = doc.toHtml()
+        body_start = html_out.find('<body')
+
+        if body_start >= 0:
+            html_out = html_out[html_out.find('>', body_start) + 1:html_out.rfind('</body>')]
+
+        for key, (lang, code) in placeholders.items():
+            escaped = html.escape(code.rstrip('\n'))
+            pre = (
+                f'<table width="100%" cellspacing="0" cellpadding="0" style="background-color:{self._code_block_bg}; '
+                f'border:1px solid {self._code_block_border}; border-radius:6px; margin-top:6px; margin-bottom:6px;"><tr><td style="padding:8px 10px;">'
+                f'<pre style="color:{self._code_block_text}; font-family:\'JetBrains Mono\', Consolas, monospace; font-size:12px;">{escaped}</pre>'
+                f'</td></tr></table>'
+            )
+            # The marker may end up wrapped in <p>..</p>; strip that wrapper so
+            # the <table> is a block of its own
+            html_out = html_out.replace(f'<p>{key}</p>', pre)
+            html_out = html_out.replace(key, pre)
+
+        # Wrap so every block inherits the welcome page's 13px size and a
+        # comfortable line height
+        return f'<div style="font-size:13px; line-height:150%;">{html_out}</div>'
+
+    def _rerender_current_block_as_markdown(self):
+        """Replace the streamed plain text of the current AI block with its
+        Markdown rendering (called once the answer is final)."""
+        text = ''.join(getattr(self, '_ai_streamed_text', []))
+
+        if not text.strip() or not hasattr(self, '_ai_msg_cell') or not self._ai_msg_cell:
+            return
+
+        # Clear the cell, then insert the rendered HTML at its start
+        cell = self._ai_msg_cell
+        start = cell.firstCursorPosition().position()
+        end = cell.lastCursorPosition().position()
+
+        cursor = self.ai_tab_chat_text.textCursor()
+        cursor.setPosition(start)
+        cursor.setPosition(end, cursor.KeepAnchor)
+        cursor.removeSelectedText()
+
+        cursor.setPosition(start)
+        rendered = self._markdown_to_html(text)
+
+        # insertHtml appends after the current block; the empty cell block is
+        # reused, so the table structure stays intact
+        cursor.insertHtml(rendered)
         self.ai_tab_chat_text.setTextCursor(cursor)
 
     def ai_tab_on_finished(self):
         """Called when AI response is complete."""
-        # Render sources block if any sources were collected
-        rag_sources = self._ai_sources.get('rag_sources', []) if self._ai_sources else []
-        skills = self._ai_sources.get('skills', []) if self._ai_sources else []
+        if getattr(self, '_ai_chat_cleared', False):
+            return
 
-        if rag_sources or skills:
-            self._ai_tab_render_sources(rag_sources, skills)
+        self._set_busy_state(False)
+
+        if hasattr(self, '_ai_thinking_timer'):
+            self._ai_thinking_timer.stop()
+
+        # Re-render the final answer as Markdown first: the flush below relies
+        # on block positions, and it must run on the final layout
+        if not getattr(self, '_ai_turn_had_error', False):
+            self._rerender_current_block_as_markdown()
+
+        # The final answer is in: flush the intermediate blocks (reasoning
+        # streamed between tool calls) so only the final block remains
+        self._ai_tab_flush_intermediate_blocks()
+
+        # Thinking happened before the answer: put its toggle above, and keep
+        # the sources note below
+        if not getattr(self, '_ai_turn_had_error', False):
+            self._ai_render_trace_toggle()
+
+        skills = self._ai_sources.get('skills', []) if self._ai_sources else []
+        self._ai_render_sources(skills)
 
         # Append total elapsed time
         if hasattr(self, '_ai_send_time') and self._ai_send_time:
             elapsed = time.time() - self._ai_send_time
-            time_text = f'⏱ Total time: {elapsed:.1f}s'
+            time_text = f'耗时 {elapsed:.1f}s'
 
             # Always append LLM performance metrics
             if self.ai_thread and hasattr(self.ai_thread, '_timing_stats'):
@@ -1210,7 +1789,7 @@ class AiPanel(PanelBase):
             cursor = self.ai_tab_chat_text.textCursor()
             cursor.movePosition(cursor.End)
             cursor.insertBlock(QTextBlockFormat())
-            cursor.insertHtml(f'<span style="color: #888888; font-size: 11px;">{time_text}</span>')
+            cursor.insertHtml(f'<span style="color:{self._ai_muted_color()}; font-size:11px;">{time_text}</span>')
             self.ai_tab_chat_text.setTextCursor(cursor)
 
         # Add a blank separator line
@@ -1220,27 +1799,51 @@ class AiPanel(PanelBase):
         self.ai_tab_chat_text.setTextCursor(cursor)
         self.ai_tab_chat_text.ensureCursorVisible()
 
-    def ai_tab_on_error(self, error_msg):
-        """Show error in chat."""
+    def ai_tab_on_error(self, error_msg, is_abort=False):
+        """Show error in chat.
+
+        is_abort marks a user-requested stop: it is rendered neutrally
+        instead of as a red failure, and the streamed blocks are flushed so
+        the partial answer is tidied rather than kept as error evidence.
+        """
+        if getattr(self, '_ai_chat_cleared', False):
+            return
+
+        self._set_busy_state(False)
+
+        # Flag the turn as failed: its streamed blocks stay as troubleshooting
+        # evidence instead of being flushed by the trailing on_finished
+        self._ai_turn_had_error = not is_abort
         self._ai_tab_remove_thinking()
+
+        if hasattr(self, '_ai_thinking_timer'):
+            self._ai_thinking_timer.stop()
+
         cursor = self.ai_tab_chat_text.textCursor()
         cursor.movePosition(cursor.End)
 
         block_fmt = QTextBlockFormat()
-        block_fmt.setBackground(QColor('#F8D7DA'))
         block_fmt.setLeftMargin(4)
         block_fmt.setRightMargin(4)
         block_fmt.setTopMargin(4)
         block_fmt.setBottomMargin(4)
-        cursor.insertBlock(block_fmt)
 
         char_fmt = QTextCharFormat()
-        char_fmt.setForeground(QColor('#721C24'))
-        char_fmt.setFontWeight(QFont.Bold)
-        cursor.insertText('Error: ', char_fmt)
 
-        char_fmt.setFontWeight(QFont.Normal)
-        cursor.insertText(error_msg, char_fmt)
+        if is_abort:
+            char_fmt.setForeground(QColor(self._ai_muted_color()))
+            char_fmt.setFontItalic(True)
+        else:
+            block_fmt.setBackground(QColor('#F8D7DA'))
+            char_fmt.setForeground(QColor('#721C24'))
+            char_fmt.setFontWeight(QFont.Bold)
+
+        cursor.insertBlock(block_fmt)
+        cursor.insertText(error_msg if is_abort else 'Error: ', char_fmt)
+
+        if not is_abort:
+            char_fmt.setFontWeight(QFont.Normal)
+            cursor.insertText(error_msg, char_fmt)
 
         self.ai_tab_chat_text.setTextCursor(cursor)
 
@@ -1253,9 +1856,15 @@ class AiPanel(PanelBase):
         # still running" and crashes the app), and its queued signals must not
         # fire into the cleared QTextEdit afterward
         self._release_ai_thread(clear_ui_state=True)
+        self._set_busy_state(False)
 
         self.ai_tab_chat_text.clear()
         self.ai_messages = [{"role": "system", "content": common_ai.SYSTEM_PROMPT + f"\n\nCurrent user: {USER}"}]
+
+        # clear() drops every document resource, including the avatar pixmaps
+        # registered by _create_chat_avatars; re-register them or later bubbles
+        # render broken images
+        self._create_chat_avatars()
 
         if self.ai_configured:
             self.ai_tab_chat_text.setHtml(self._welcome_html())
@@ -1339,6 +1948,20 @@ class AiPanel(PanelBase):
 
         self._ai_pending_threads = [t for t in pending if t.isRunning()]
 
+    def _init_streaming_state(self):
+        """Set the per-turn streaming state to its idle values.
+
+        Called from build_ai_tab so the attributes exist before the first
+        message, and from _reset_ai_streaming_state after a Clear.
+        """
+        self._ai_msg_cell = None
+        self._ai_first_token = False
+        self._ai_streamed_text = []
+        self._ai_turn_start_pos = -1
+        self._ai_last_block_start_pos = -1
+        self._ai_turn_had_error = False
+        self._ai_traces = {}
+
     def _reset_ai_streaming_state(self):
         """Reset the per-message streaming state used by the token/thinking
         animation, so late callbacks don't touch a cell we just cleared."""
@@ -1351,6 +1974,18 @@ class AiPanel(PanelBase):
         # is None
         self._ai_msg_cell = None
         self._ai_first_token = False
+        self._ai_streamed_text = []
+
+        # Queued signals already posted before the clear must not write into
+        # the cleared chat; the next send resets this flag
+        self._ai_chat_cleared = True
+        self._ai_send_time = 0
+
+        # Late on_finished callbacks from a cleared chat must not flush
+        # stale positions into the new document
+        self._ai_turn_start_pos = -1
+        self._ai_last_block_start_pos = -1
+        self._ai_traces = {}
 
     def ai_handle_confirm_request(self, command):
         """Show a themed dialog to confirm dangerous command execution.
@@ -1360,6 +1995,11 @@ class AiPanel(PanelBase):
         dialog that clashes with the AntD-ish UI.
         """
         from gui import theme
+
+        thread = self.ai_thread
+
+        if thread is None or not thread.isRunning():
+            return
 
         dialog = QDialog(self)
         dialog.setWindowTitle('AI 危险命令确认')
@@ -1438,9 +2078,33 @@ class AiPanel(PanelBase):
         reject_btn.clicked.connect(_reject)
         allow_btn.clicked.connect(_allow)
 
-        self.ai_thread.set_confirm_result(dialog.exec_() == 1)
+        thread.set_confirm_result(dialog.exec_() == 1)
 
     # ---- For AI TAB (end) ----
+
+    def analyze_job(self, job_id):
+        """Switch to ANALYZE/JOB, prefill the job id and start the analysis.
+
+        Used by the LSF JOB page "Analyze" button, the JOBS Status column and
+        the Function menu, replacing the old local check_issue_reason popup.
+        Returns False when ANALYZE/JOB is not built (should not happen: the
+        tab is built in __init__).
+        """
+        job_id = str(job_id or '').strip()
+        view = self._analyze_views.get('job')
+
+        if not job_id or view is None:
+            return False
+
+        self.main_tab.setCurrentWidget(self.analyze_tab)
+        self.analyze_subtabs.setCurrentWidget(view['tab'])
+
+        if view['input'] is not None:
+            view['input'].setText(job_id)
+
+        self._start_analyze('job')
+
+        return True
 
     def _start_analyze(self, kind):
         """Trigger an analyze report of the given kind (job/user/queue/cluster).
@@ -1537,8 +2201,8 @@ class AiPanel(PanelBase):
         Thread/msgbox/canceled/start are tracked by (kind, target) so multiple
         jobs can run concurrently without clobbering each other's state.
         """
-        # Output path: <ai_db_path>/ai_report/<kind>/<target>[_<status>]_<timestamp>.html
-        report_dir = common_ai.resolve_report_dir(kind)
+        # Output path: <ai_db_path>/ai_report/<owner>/<kind>/<target>[_<status>]_<timestamp>.html
+        report_dir = common_ai.resolve_report_dir(kind, cluster=self.context.cluster or '')
         safe_target = re.sub(r'\[(\d+)\]', r'_\1', str(target))
         safe_target = re.sub(r'[^A-Za-z0-9._-]', '_', safe_target)
         safe_target = re.sub(r'_+', '_', safe_target).strip('_')
@@ -1549,10 +2213,6 @@ class AiPanel(PanelBase):
 
         lmstat_path = config_license.lmstat_path if hasattr(config_license, 'lmstat_path') else 'lmstat'
         lmstat_bsub_command = config_license.lmstat_bsub_command if hasattr(config_license, 'lmstat_bsub_command') else ''
-        embedding_model = config_ai.ai_embedding_model_name if hasattr(config_ai, 'ai_embedding_model_name') else ''
-        embedding_api_base_url = config_ai.ai_embedding_api_base_url if hasattr(config_ai, 'ai_embedding_api_base_url') else ''
-        embedding_api_key = config_ai.ai_embedding_api_key if hasattr(config_ai, 'ai_embedding_api_key') else ''
-
         thread = common_ai.AnalyzeReportThread(
             report_type=kind,
             target=target,
@@ -1564,10 +2224,6 @@ class AiPanel(PanelBase):
             db_path=self.context.cluster_db_path,
             lmstat_path=lmstat_path,
             lmstat_bsub_command=lmstat_bsub_command,
-            doc_chunks=self.ai_doc_chunks,
-            embedding_model=embedding_model,
-            embedding_api_base_url=embedding_api_base_url,
-            embedding_api_key=embedding_api_key,
             cluster=self.context.cluster,
             debug=False,
         )
@@ -1585,14 +2241,13 @@ class AiPanel(PanelBase):
             self.main_tab.setCurrentWidget(self.analyze_tab)
             self.analyze_subtabs.setCurrentWidget(view['tab'])
 
-        # Non-modal progress dialog with Cancel (one per target)
-        msgbox = QMessageBox(QMessageBox.Information, cfg['dialog'],
-                             cfg['working'].format(target=target) + '\n'
-                             '（耗时通常数十秒到数分钟，完成后会在 ANALYZE 页面展示报告）\n\n'
-                             '可点击 Cancel 中止本次分析。',
-                             QMessageBox.Cancel, self)
-        msgbox.setModal(False)
-        msgbox.buttonClicked.connect(lambda _b, k=kind, t=target: self._analyze_cancel(k, t))
+        # Non-modal progress card with Cancel (one per target)
+        msgbox = ProgressCardDialog(
+            self, cfg['dialog'],
+            cfg['working'].format(target=target) + '\n'
+            '（耗时通常数十秒到数分钟，完成后会在 ANALYZE 页面展示报告）\n\n'
+            '可点击 Cancel 中止本次分析。')
+        msgbox.canceled.connect(lambda k=kind, t=target: self._analyze_cancel(k, t))
         self._analyze_msgboxes[key] = msgbox
         msgbox.show()
 
@@ -1732,8 +2387,25 @@ class AiInputBox(QTextEdit):
     """
     Multi-line input box for AI tab.
     Enter sends message, Shift+Enter inserts newline.
+    Height grows with content from min_h up to max_h, then scrolls.
     """
     send_requested = pyqtSignal()
+
+    MIN_HEIGHT = 54
+    MAX_HEIGHT = 180
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(self.MIN_HEIGHT)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.textChanged.connect(self._adjust_height)
+
+    def _adjust_height(self):
+        # Document height + frame; the scrollbar only appears once max_h is hit
+        margins = self.contentsMargins()
+        doc_height = int(self.document().size().height()) + margins.top() + margins.bottom() + 8
+        self.setFixedHeight(max(self.MIN_HEIGHT, min(doc_height, self.MAX_HEIGHT)))
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):

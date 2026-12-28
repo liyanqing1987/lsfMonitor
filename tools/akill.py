@@ -4,13 +4,16 @@
 # Author      : liyanqing.1987
 # Created On  : 2026-09-02
 # Description : Batch bkill helper: select jobs by id / name / user / host /
-#               queue, with '*' as the only wildcard
+#               queue, with '*' as the only wildcard. All conditions share
+#               one intersection path over the bjobs result: a single
+#               condition kills only the current user's matching jobs; to
+#               kill another user's jobs pass that user explicitly with -u.
 ################################
 
 import os
 import re
 import sys
-import shlex
+import getpass
 import argparse
 
 sys.path.insert(0, str(os.environ['LSFMONITOR_INSTALL_PATH']))
@@ -18,6 +21,24 @@ from common import common
 from common import common_lsf
 
 os.environ['PYTHONUNBUFFERED'] = '1'
+
+
+def jobid_match_pattern(jobid):
+    """Return the regex matching bjobs keys for one user-supplied jobid.
+
+    Array ids: '101[3]' matches exactly that element (bkill 101[3] kills one
+    element); a plain base id '101' matches the base row and every element of
+    that array (bkill 101 kills the whole array) and never any other base id.
+    """
+    match = re.fullmatch(r'(\d+)(\[\d+\])?', str(jobid))
+
+    if not match:
+        return None
+
+    if match.group(2):
+        return '^' + re.escape(match.group(1) + match.group(2)) + '$'
+
+    return '^' + re.escape(match.group(1)) + r'(\[\d+\])?$'
 
 
 def read_args():
@@ -28,8 +49,9 @@ def read_args():
         description="""
 akill — LSF 作业批量删除工具
 
-按 jobid/job_name/command/submit_time/execute_host/queue/user 等条件批量删除 LSF 作业，
-支持模糊匹配和 jobid 范围（如 "10200-10450"）。
+按 jobid/job_name/command/submit_time/execute_host/queue/user 等条件批量删除当前用户的 LSF 作业，
+支持模糊匹配和 jobid 范围（如 "10200-10450"）；多条件取交集。
+要删除其他用户的作业，必须显式用 -u 指定该用户。
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -53,15 +75,15 @@ akill — LSF 作业批量删除工具
     parser.add_argument('-m', '--execute_host',
                         nargs='+',
                         default=[],
-                        help='按执行主机删除作业')
+                        help='按执行主机删除当前用户的作业')
     parser.add_argument('-q', '--queue',
                         nargs='+',
                         default=[],
-                        help='按队列删除作业')
+                        help='按队列删除当前用户的作业')
     parser.add_argument('-u', '--user',
                         nargs='+',
                         default=[],
-                        help='按用户删除作业')
+                        help='按用户删除作业（删他人作业必须显式指定）')
 
     args = parser.parse_args()
 
@@ -98,14 +120,13 @@ class AutoKill():
         self.jobid_list = []
 
         for jobid in orig_jobid_list:
-            if jobid == '0':
-                self.jobid_list = ['0', ]
-                break
-            elif re.match(r'^\d+$', jobid):
+            if re.fullmatch(r'\d+(\[\d+\])?', jobid):
+                # Plain ids and array-element ids ('101[3]'); the bjobs keys
+                # carry the array index, so both forms must be accepted
                 self.jobid_list.append(jobid)
             elif re.search(r'\*', jobid):
                 # Keep the raw pattern with '*'; conversion to '.*' happens once
-                # in kill_base_jobid to avoid double-conversion (123* -> 123.* -> 123..*)
+                # in _jobid_pattern to avoid double-conversion (123* -> 123.* -> 123..*)
                 self.jobid_list.append(jobid)
             elif my_match := re.match(r'^(\d+)-(\d+)$', jobid):
                 start_jobid = int(my_match.group(1))
@@ -129,91 +150,103 @@ class AutoKill():
             if line:
                 common.bprint('  ' + str(line))
 
-    def kill_base_jobid(self, jobs_dic):
-        self.get_real_jobid_list()
+        return return_code
 
-        for (job, job_dic) in jobs_dic.items():
+    @staticmethod
+    def _jobid_pattern(jobid):
+        """Return the match pattern for one jobid, or None when invalid."""
+
+        if re.search(r'\*', jobid):
+            # Glob semantics with '*' as the only wildcard: escape everything
+            # else first so array ids ('101[*' = every element of array 101)
+            # don't break the regex
+            return '^' + re.escape(jobid).replace(r'\*', '.*') + '$'
+
+        return jobid_match_pattern(jobid)
+
+    def _job_matches_all(self, job, job_dic, expected_users=None):
+        """Return True only when the job satisfies every supplied condition.
+
+        expected_users: the user set bjobs was queried with (current user when
+        -u is absent). Checked as a second line of defense so a malformed
+        bjobs answer can never leak another user's job into the kill list.
+        """
+        if expected_users is not None and str(job_dic.get('user') or '') not in expected_users:
+            return False
+
+        if self.jobid_list:
+            matched = False
+
             for jobid in self.jobid_list:
-                if re.search(r'\*', jobid):
-                    jobid_pattern = re.sub(r'\*', '.*', jobid)
-                else:
-                    jobid_pattern = re.escape(jobid)
+                pattern = self._jobid_pattern(jobid)
 
-                if re.match(r'^' + jobid_pattern + r'$', str(job)):
-                    command = 'bkill ' + str(job)
-                    self.run_command(command)
+                if pattern and re.match(pattern, str(job)):
+                    matched = True
+                    break
 
-    def kill_base_job_name(self, jobs_dic):
-        for (job, job_dic) in jobs_dic.items():
-            for job_name in self.job_name_list:
-                # Glob semantics: only '*' is a wildcard; without it the whole
-                # name must match, so "test" cannot kill "test2"
-                job_name_pattern = re.escape(job_name).replace(r'\*', '.*')
+            if not matched:
+                return False
 
-                if job_dic['job_name'] and re.fullmatch(job_name_pattern, job_dic['job_name']):
-                    command = 'bkill ' + str(job)
-                    self.run_command(command)
+        if self.job_name_list:
+            if not any(re.fullmatch(re.escape(name).replace(r'\*', '.*'), job_dic.get('job_name') or '') for name in self.job_name_list):
+                return False
 
-    def kill_base_command(self, jobs_dic):
-        for (job, job_dic) in jobs_dic.items():
-            for command in self.command_list:
-                # Glob semantics: only '*' is a wildcard; without it the whole
-                # command must match, so "sleep" cannot kill "sleep 100"
-                command_pattern = re.escape(command).replace(r'\*', '.*')
+        if self.command_list:
+            if not any(re.fullmatch(re.escape(command).replace(r'\*', '.*'), job_dic.get('command') or '') for command in self.command_list):
+                return False
 
-                if job_dic['command'] and re.fullmatch(command_pattern, job_dic['command']):
-                    command = 'bkill ' + str(job)
-                    self.run_command(command)
-
-    def kill_base_submit_time(self, jobs_dic):
-        for (job, job_dic) in jobs_dic.items():
-            for submit_time in self.submit_time_list:
-                # Glob semantics: only '*' is a wildcard, everything else is literal
-                submit_time_pattern = re.escape(submit_time).replace(r'\*', '.*')
-
-                if job_dic['submitted_time'] and re.search(submit_time_pattern, job_dic['submitted_time']):
-                    command = 'bkill ' + str(job)
-                    self.run_command(command)
-
-    def kill_base_execute_host(self):
-        for execute_host in self.execute_host_list:
-            command = 'bkill -m ' + shlex.quote(str(execute_host)) + ' 0'
-            self.run_command(command)
-
-    def kill_base_queue(self):
-        for queue in self.queue_list:
-            command = 'bkill -q ' + shlex.quote(str(queue)) + ' 0'
-            self.run_command(command)
-
-    def kill_base_user(self):
-        for user in self.user_list:
-            command = 'bkill -u ' + shlex.quote(str(user)) + ' 0'
-            self.run_command(command)
-
-    def run(self):
-        if self.jobid_list or self.job_name_list or self.command_list or self.submit_time_list:
-            jobs_dic = common_lsf.get_bjobs_uf_info(command='bjobs -r -p -UF')
-
-            if self.jobid_list:
-                self.kill_base_jobid(jobs_dic)
-
-            if self.job_name_list:
-                self.kill_base_job_name(jobs_dic)
-
-            if self.command_list:
-                self.kill_base_command(jobs_dic)
-
-            if self.submit_time_list:
-                self.kill_base_submit_time(jobs_dic)
+        if self.submit_time_list:
+            if not any(re.search(re.escape(submit_time).replace(r'\*', '.*'), job_dic.get('submitted_time') or '') for submit_time in self.submit_time_list):
+                return False
 
         if self.execute_host_list:
-            self.kill_base_execute_host()
+            started_hosts = common_lsf.get_exec_host_list(job_dic.get('started_on'))
+
+            if not any(host in started_hosts for host in self.execute_host_list):
+                return False
 
         if self.queue_list:
-            self.kill_base_queue()
+            if str(job_dic.get('queue') or '') not in self.queue_list:
+                return False
 
         if self.user_list:
-            self.kill_base_user()
+            if str(job_dic.get('user') or '') not in self.user_list:
+                return False
+
+        return True
+
+    def run(self):
+        # Normalize -j once so every condition below shares the same jobid
+        # semantics
+        if self.jobid_list:
+            self.get_real_jobid_list()
+
+        condition_names = ('jobid_list', 'job_name_list', 'command_list', 'submit_time_list',
+                           'execute_host_list', 'queue_list', 'user_list')
+        active = [name for name in condition_names if getattr(self, name)]
+
+        if not active:
+            return
+
+        # All conditions share one intersection path over the bjobs result:
+        # a "bkill <condition> 0" would hand the match-all placeholder "0" to
+        # bkill and kill every user's job in that queue/host. To kill another
+        # user's jobs, pass that user explicitly with -u (then bjobs is run
+        # with -u for that user).
+        current_user = getpass.getuser()
+        users = ','.join(self.user_list) if self.user_list else current_user
+
+        if not re.fullmatch(r'[A-Za-z0-9_,.\-]+', users):
+            common.bprint(f'Invalid user list: {users}', level='Error')
+            sys.exit(1)
+
+        command = 'bjobs -u ' + users + ' -r -p -UF'
+        jobs_dic = common_lsf.get_bjobs_uf_info(command=command)
+        expected_users = set(users.split(','))
+
+        for (job, job_dic) in jobs_dic.items():
+            if self._job_matches_all(job, job_dic, expected_users):
+                self.run_command('bkill ' + str(job))
 
 
 ################

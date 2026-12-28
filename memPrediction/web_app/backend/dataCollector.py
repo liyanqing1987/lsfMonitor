@@ -83,6 +83,7 @@ class DataCollector:
             chunk_id = i // chunk_size + 1
             index_name = f"{base_name}_{chunk_id:03d}"
             success = self.es_db.save_data(index_name, df_chunk)
+
             if not success:
                 logger.warning(f"Failed to save chunk {chunk_id} to {index_name}")
                 ret = False

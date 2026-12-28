@@ -1,0 +1,3 @@
+# 占位：保留共享父目录 ai_report/，运行时各用户 <owner>/<kind>/*.html 不入库
+*
+!.gitignore

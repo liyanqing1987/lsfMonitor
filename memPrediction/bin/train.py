@@ -27,7 +27,6 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 from imblearn.over_sampling import SMOTE
 from sklearn.metrics import mean_squared_error as MSE
-from sklearn.ensemble import RandomForestRegressor
 
 sys.path.append(str(os.environ['MEM_PREDICTION_INSTALL_PATH']))
 
@@ -35,12 +34,22 @@ from config import config
 from common import common, common_model
 
 USER = getpass.getuser()
-LOG_PATH = '/tmp/memPrediction.' + str(USER) + '.train.log'
+LOG_PATH = os.environ.get('MEM_PREDICTION_TRAIN_LOG', '/tmp/memPrediction.' + str(USER) + '.train.log')
+
+# The log holds every user's job command/cwd lines: refuse a pre-planted
+# symlink at the predictable /tmp path instead of writing through it.
+if os.path.islink(LOG_PATH):
+    print('*Error*: "' + LOG_PATH + '" is a symbolic link, please check it to avoid writing to an unexpected file.')
+    sys.exit(1)
 
 if not os.path.exists('/tmp/memPrediction'):
     os.makedirs('/tmp/memPrediction')
 
 logger = common.get_logger(save_log=True, log_path=LOG_PATH, name='root', level=logging.DEBUG)
+
+# Keep the log readable by the owner only.
+if os.path.exists(LOG_PATH):
+    os.chmod(LOG_PATH, 0o600)
 
 
 def read_args():
@@ -84,6 +93,19 @@ class MemoryPredictionException(Exception):
         return f'{self.__class__.__name__}: [{self.code}] {self.message}'
 
 
+def filter_done_jobs(data_frame):
+    """Keep only DONE jobs when a status column is present.
+
+    EXIT/incomplete jobs have truncated memory peaks and would bias the
+    regression target. The filter must run BEFORE the column trim, because the
+    training column list does not include status.
+    """
+    if 'status' in data_frame.columns:
+        return data_frame[data_frame['status'] == 'DONE']
+
+    return data_frame
+
+
 class TrainingModel:
     def __init__(self, start_date, end_date, data_path, training_cfg):
         self.start_date, self.end_date, self.data_path, self.training_yaml = (start_date, end_date, data_path, training_cfg)
@@ -106,21 +128,6 @@ class TrainingModel:
         for new_dir in new_dir_list:
             self.create_path(new_dir)
 
-        sibling_path_list = os.listdir(work_dir)
-        link_flag = False
-
-        for sibling in sibling_path_list:
-            if sibling == 'latest':
-                if not os.path.islink(os.path.join(work_dir, sibling)):
-                    logger.error('Could not create latest link, because latest exists!')
-
-                link_flag = True
-                break
-
-        if not link_flag:
-            os.symlink(self.working_dir, os.path.join(work_dir, 'latest'))
-
-        self.model_config_dic = {}
         self.model_config_dic = copy.deepcopy(self.training_config_dic)
 
         # Init Config
@@ -160,6 +167,10 @@ class TrainingModel:
 
         # dump config
         self.dump_config()
+
+        # Latest is switched by tools/update only after the RMSE gate passes,
+        # so a rejected model can never become live.
+        logger.info('    model ready, run tools/update to publish it: %s' % self.working_dir)
 
     @staticmethod
     def read_config(config_yaml: str):
@@ -226,25 +237,31 @@ class TrainingModel:
                 df = None
 
                 if hasattr(config, 'job_format') and config.job_format.lower() == 'json':
-                    file_date = datetime.strptime(file, '%Y%m%d')
+                    try:
+                        file_date = datetime.strptime(file, '%Y%m%d')
 
-                    if self.start_date_utc <= file_date <= self.end_date_utc:
-                        logger.info("reading %s data ..." % file_date)
-                        file_path = os.path.join(self.data_path, file)
-                        df = pd.read_json(file_path, orient='index')
-                        df.rename(columns={'index': 'job_id'}, inplace=True)
-                        df.reset_index(inplace=True)
+                        if self.start_date_utc <= file_date <= self.end_date_utc:
+                            logger.info("reading %s data ..." % file_date)
+                            file_path = os.path.join(self.data_path, file)
+                            df = pd.read_json(file_path, orient='index')
+                            df.rename(columns={'index': 'job_id'}, inplace=True)
+                            df.reset_index(inplace=True)
+                    except Exception:
+                        pass
                 elif hasattr(config, 'job_format') and config.job_format.lower() == 'sqlite':
-                    file_date = datetime.strptime(file.replace('.db', ''), '%Y%m%d')
+                    try: 
+                        file_date = datetime.strptime(file.replace('.db', ''), '%Y%m%d')
 
-                    if self.start_date_utc <= file_date <= self.end_date_utc:
-                        logger.info("reading %s data ..." % file_date)
-                        file_path = os.path.join(self.data_path, file)
-                        conn = sqlite3.connect(file_path)
-                        query = 'SELECT * FROM job LIMIT 1000'
-                        df = pd.read_sql_query(query, conn)
-                        df.rename(columns={'job': 'job_id'}, inplace=True)
-                        df.reset_index(inplace=True)
+                        if self.start_date_utc <= file_date <= self.end_date_utc:
+                            logger.info("reading %s data ..." % file_date)
+                            file_path = os.path.join(self.data_path, file)
+                            conn = sqlite3.connect(file_path)
+                            query = 'SELECT * FROM job'
+                            df = pd.read_sql_query(query, conn)
+                            df.rename(columns={'job': 'job_id'}, inplace=True)
+                            df.reset_index(inplace=True)
+                    except Exception:
+                        pass
                 else:
                     if my_match := re.match(r'^job_info_(\S+).csv$', file):
                         file_date = datetime.strptime(my_match.group(1), '%Y%m%d')
@@ -260,11 +277,11 @@ class TrainingModel:
                     # For extra test
                     df['block'] = 'top'
 
+                    # Drop EXIT/incomplete rows before the column trim, which
+                    # removes the status column needed by the filter.
+                    df = filter_done_jobs(df)
                     df = df[original_column_list]
                     df['rusage_mem'] = 0
-
-                    if 'status' in df.columns:
-                        df = df[df['status'] == 'DONE']
 
                     if num == 0:
                         df.to_csv(merge_path, encoding='utf_8_sig', index=False)
@@ -293,6 +310,11 @@ class TrainingModel:
         """
         logger.info("Drop data whose result column is NULL")
         self.df.dropna(subset=self.result_name_list, inplace=True)
+
+        # Embedding tables are built later with a fresh RangeIndex; a stale
+        # index would pair every row after the first dropped one with the
+        # wrong vector and add ghost rows
+        self.df.reset_index(drop=True, inplace=True)
 
     def fill_null_factor(self):
         """
@@ -330,34 +352,6 @@ class TrainingModel:
 
         # word2vector model
         self.training_base_model()
-
-    def postfeature_process(self):
-        self.replace_rusage_memory()
-
-    def replace_rusage_memory(self):
-        """
-        replace rusage memory when rusage memory is 0G
-        """
-        logger.info("Replace rusage memory is 0G ...")
-
-        rusage_factor_list = ['day_of_weekday', 'hour_of_day', 'month', 'user', 'project', 'queue']
-        rusage_result_list = ['rusage_mem']
-
-        train_dataset = self.struct_data[self.struct_data['rusage_mem'] != 0]
-        fill_dataset = self.struct_data[self.struct_data['rusage_mem'] == 0]
-
-        X_train, y_train = train_dataset[rusage_factor_list], train_dataset[rusage_result_list]
-        rf_rusage_model = RandomForestRegressor(n_estimators=64, random_state=6)
-        rf_rusage_model.fit(X_train, y_train)
-
-        fill_rusage_data = rf_rusage_model.predict(fill_dataset[rusage_factor_list])
-
-        self.struct_data.loc[self.struct_data['rusage_mem'] == 0, ['rusage_mem']] = fill_rusage_data
-
-        rusage_model_file = os.path.join(self.model_dir, 'rusage.model')
-        pickle.dump(rf_rusage_model, open(rusage_model_file, "wb"))
-
-        self.model_config_dic['rusage_model'] = rusage_model_file
 
     def gen_time_feature(self):
         """
@@ -613,9 +607,9 @@ class TrainingModel:
         self.test_df['max_mem_interval'] = pd.cut(self.test_df['max_mem'].values.reshape(-1), bins)
         logger.info("max mem interval value counts is \n %s" % str(self.test_df["max_mem_interval"].value_counts()))
 
-        result_df['max_mem_num'] = self.test_df["max_mem"].groupby(self.test_df['max_mem_interval']).count()
-        result_df['pre_mem_diff'] = (self.test_df['pre_mem'] - self.test_df["max_mem"]).groupby(self.test_df['max_mem_interval']).mean()
-        result_df['pre_mem_diff_rate'] = (((self.test_df['pre_mem'] - self.test_df["max_mem"]) / self.test_df["max_mem"]) * 100).groupby(self.test_df['max_mem_interval']).mean()
+        result_df['max_mem_num'] = self.test_df["max_mem"].groupby(self.test_df['max_mem_interval'], observed=False).count()
+        result_df['pre_mem_diff'] = (self.test_df['pre_mem'] - self.test_df["max_mem"]).groupby(self.test_df['max_mem_interval'], observed=False).mean()
+        result_df['pre_mem_diff_rate'] = (((self.test_df['pre_mem'] - self.test_df["max_mem"]) / self.test_df["max_mem"]) * 100).groupby(self.test_df['max_mem_interval'], observed=False).mean()
 
         report_file = os.path.join(self.rpt_dir, 'rpt')
 
@@ -663,6 +657,7 @@ def main():
     except Exception as error:
         logger.error(f'{str(error)}')
         logger.debug(f'{traceback.format_exc()}')
+        sys.exit(1)
 
 
 if __name__ == '__main__':

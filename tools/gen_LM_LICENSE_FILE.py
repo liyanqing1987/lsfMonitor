@@ -21,7 +21,7 @@ from common import common_config
 from common import common_license
 
 # License config loaded via the unified loader
-config = common_config.load_config('license')
+config = common_config.load_config_required('license')
 
 
 def read_args():
@@ -78,7 +78,12 @@ def get_LM_LICENSE_FILE_setting(module_files_dir_list):
                                 else:
                                     break
                             else:
-                                for license_server in re.findall(r'\d+@\S+', line):
+                                for license_server in common_license.extract_license_servers(line):
+                                    if not common_license.valid_license_server(license_server):
+                                        common.bprint(f'Skip invalid license server "{license_server}"',
+                                                      level='Warning')
+                                        continue
+
                                     print('    Find ' + str(license_server))
 
                                     if license_server not in LM_LICENSE_FILE_list:

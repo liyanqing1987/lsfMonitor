@@ -11,15 +11,15 @@ import os
 import re
 import sys
 import time
-import threading
 import copy
+import tempfile
 import shlex
 import datetime
-import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
 
-from PyQt5.QtCore import QDate, Qt, QThread, QTimer
+from PyQt5.QtCore import QDate, Qt, QTimer
 from PyQt5.QtGui import QBrush, QColor, QFont, QIcon
 from PyQt5.QtWidgets import QAction, QApplication, QDateEdit, QFileDialog, QFrame, QGridLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QInputDialog
 
@@ -40,10 +40,10 @@ ShowMessage = common_pyqt5.ShowMessage
 from common import common_config
 
 from gui.panel_base import PanelBase
-from gui.theme import STATUS_RUN, STATUS_PEND, STATUS_DONE, STATUS_EXIT
+from gui.theme import STATUS_RUN, STATUS_DONE, STATUS_EXIT, STATUS_WARN
 from gui import theme
 
-config_lsf = common_config.load_config('lsf')
+config_lsf = common_config.load_config_required('lsf')
 
 from gui.version import VERSION, RELEASE_DATE, USER
 
@@ -57,6 +57,9 @@ TAB_LOAD = 'LOAD'
 TAB_USERS = 'USERS'
 TAB_QUEUES = 'QUEUES'
 TAB_UTILIZATION = 'UTILIZATION'
+
+# LSF data cache TTL, seconds
+LSF_INFO_CACHE_SECOND = 30
 
 # After a kill, bjobs may need a moment to reflect the new state (interactive
 # jobs can take tens of seconds); poll until a terminal state or until the job
@@ -72,18 +75,38 @@ KILL_IN_PROGRESS_PATTERN = re.compile(
 
 # HOSTS columns whose value comes from the lsload fallback when a host's
 # bhosts -l row is mis-parsed (see common_lsf.get_bhosts_load_info)
-FALLBACK_COLUMN_NAMES = ('Ut (%)', 'Swp (G)', 'Tmp (G)', 'saMem (G)')
+FALLBACK_COLUMN_NAMES = ('Ut (%)', 'Tmp (G)', 'saMem (G)')
 FALLBACK_COLUMN_TIP = "Taken from lsload: this host's bhosts -l row could not be parsed."
 
+
+# LOAD charts' lower-right hints: how to read each metric and what counts as
+# bad. Wording follows LSF's own load-index descriptions (lsinfo -l); the
+# thresholds match the HOSTS tab colouring so the two tabs agree.
+def _prepare_runtime_dir(path):
+    """Create the private runtime directory, or fall back when it is squatted.
+
+    /tmp is shared: another user can pre-create the predictable directory with
+    mode 0700. mkdir(exist_ok=True) then succeeds silently and chmod raises
+    PermissionError at import time, aborting startup with no hint.
+    """
+    try:
+        path.mkdir(mode=0o700, exist_ok=True)
+        path.chmod(0o700)
+    except (PermissionError, FileExistsError, NotADirectoryError):
+        return Path(tempfile.mkdtemp(prefix=f'runtime-{os.getuid()}-'))
+
+    return path
+
+
+DEFAULT_RUNTIME_DIR = _prepare_runtime_dir(DEFAULT_RUNTIME_DIR)
+
 os.environ.update({
+    # Cap bsub retries so a submission rejected while mbatchd flaps does not
+    # hang forever (LSF's default is unlimited retries).
     'LSB_NTRIES': '3',
     'PYTHONUNBUFFERED': '1',
     'XDG_RUNTIME_DIR': os.environ.get('XDG_RUNTIME_DIR', str(DEFAULT_RUNTIME_DIR))
 })
-
-# Ensure runtime directory exists
-DEFAULT_RUNTIME_DIR.mkdir(exist_ok=True)
-DEFAULT_RUNTIME_DIR.chmod(0o700)
 
 
 def _safe_int(value):
@@ -93,6 +116,205 @@ def _safe_int(value):
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _merge_intervals(interval_list, begin, end):
+    """Add [begin, end] to a sorted disjoint interval list."""
+    result = []
+
+    for (old_begin, old_end) in sorted(list(interval_list) + [(begin, end)]):
+        if result and old_begin <= result[-1][1]:
+            result[-1] = (result[-1][0], max(result[-1][1], old_end))
+        else:
+            result.append((old_begin, old_end))
+
+    return result
+
+
+def _summarize_cached_utilization(cached_full_util, begin_second, end_second, detail_mode):
+    """Rebuild per-queue averages from a cached utilization entry.
+
+    A queue with no sample inside [begin_second, end_second] is omitted instead
+    of reported as 0.0: the cold path also treats that window as "no data", and
+    a flat zero curve made sampler downtime look like an idle cluster.
+    """
+    queue_utilization_dic = {}
+
+    for queue in cached_full_util:
+        queue_entry = {'is_deleted': cached_full_util[queue]['is_deleted']}
+        has_sample = False
+
+        for res in ['slot', 'cpu', 'mem']:
+            vals = []
+
+            for ts_key, val in cached_full_util[queue][res].items():
+                if detail_mode:
+                    ts = int(time.mktime(time.strptime(ts_key, '%Y%m%d_%H%M%S')))
+                else:
+                    ts = int(time.mktime(time.strptime(f"{ts_key[:4]}-{ts_key[4:6]}-{ts_key[6:8]} 12:00:00", '%Y-%m-%d %H:%M:%S')))
+
+                if begin_second <= ts <= end_second:
+                    vals.append(val)
+
+            if vals:
+                queue_entry[res] = round(sum(vals) / len(vals), 1)
+                has_sample = True
+            else:
+                queue_entry[res] = 0.0
+
+        if has_sample:
+            queue_utilization_dic[queue] = queue_entry
+
+    return queue_utilization_dic
+
+
+def _build_full_time_util(all_time_based_util, all_queue_avg):
+    """Flatten per-queue time-bucket lists into per-timestamp averages.
+
+    Keys are pre-seeded for every selected queue (even with no sample), so the
+    caller must drop sample-less queues via _summarize_cached_utilization to
+    match the cached path's "no data" semantics.
+    """
+    full_time_util = {}
+
+    for queue in all_time_based_util:
+        full_time_util[queue] = {'is_deleted': all_queue_avg[queue]['is_deleted']}
+
+        for res in ['slot', 'cpu', 'mem']:
+            res_data = all_time_based_util[queue][res]
+            avg_vals = {}
+
+            for time_key, vals in res_data.items():
+                avg_vals[time_key] = round(sum(vals) / len(vals), 1) if isinstance(vals, list) else vals
+
+            full_time_util[queue][res] = avg_vals
+
+    return full_time_util
+
+
+def _summarize_cold_utilization(all_time_based_util, all_queue_avg):
+    """Cold-path per-queue averages: same "no sample -> omit" rule as the cache.
+
+    Every bucket was already read inside the requested window, so there is no
+    timestamp filtering here — that also avoids re-parsing each time key.
+    """
+
+    full_time_util = _build_full_time_util(all_time_based_util, all_queue_avg)
+    queue_utilization_dic = {}
+
+    for queue in full_time_util:
+        queue_entry = {'is_deleted': full_time_util[queue]['is_deleted']}
+        has_sample = False
+
+        for res in ['slot', 'cpu', 'mem']:
+            vals = list(full_time_util[queue][res].values())
+            queue_entry[res] = round(sum(vals) / len(vals), 1) if vals else 0.0
+            has_sample = has_sample or bool(vals)
+
+        if has_sample:
+            queue_utilization_dic[queue] = queue_entry
+
+    return queue_utilization_dic, full_time_util
+
+
+def _interval_covers(interval_list, begin, end):
+    """Return True when one stored interval fully covers [begin, end].
+
+    A min/max range is not enough: querying January and March stores a range
+    that also spans February, but February was never loaded — averaging its
+    (absent) samples produced a flat 0 curve.
+    """
+    return any(old_begin <= begin and end <= old_end for (old_begin, old_end) in interval_list)
+
+
+def maxmem_filter_match(specified_maxmem, maxmem):
+    """Match one HOSTS MaxMem filter value; '-' is the display form of 0."""
+    specified_maxmem = re.sub(r'G', '', specified_maxmem)
+
+    if specified_maxmem == '-':
+        return maxmem == 0
+
+    return specified_maxmem == str(maxmem)
+
+
+def history_where_condition(jobid):
+    """Return the SQL WHERE condition for the JOB tab history lookup.
+
+    History dbs store array jobs under their element ids ("123[5]"): an
+    indexed input queries exactly that element, while a base id matches its
+    own row plus every element of that array.
+    """
+    match = re.match(r'^(\d+)(\[\d+\])?$', str(jobid))
+
+    if not match:
+        return 'WHERE job="' + str(jobid) + '"'
+
+    if match.group(2):
+        return 'WHERE job="' + match.group(1) + match.group(2) + '"'
+
+    return 'WHERE job="' + match.group(1) + '" OR job LIKE "' + match.group(1) + '[%"'
+
+
+def history_job_matches(jobid, key):
+    """Return True when one history db key belongs to the queried job."""
+    match = re.match(r'^(\d+)(\[\d+\])?$', str(jobid))
+
+    if not match:
+        return str(key) == str(jobid)
+
+    if match.group(2):
+        return str(key) == match.group(1) + match.group(2)
+
+    return str(key) == match.group(1) or str(key).startswith(match.group(1) + '[')
+
+
+def alias_history_base_id(job_dic, requested_job):
+    """Alias a base id to its first element row when only elements matched.
+
+    A finished array job has no base row in the history db; without the alias
+    the key check discards the element rows that were just read.
+    """
+    if requested_job in job_dic:
+        return job_dic
+
+    for key in job_dic:
+        if history_job_matches(requested_job, key):
+            job_dic[requested_job] = job_dic[key]
+            break
+
+    return job_dic
+
+
+RUSAGE_UNIT_FACTOR = {'KB': 1024, 'MB': 1, 'GB': 1 / 1024, 'TB': 1 / 1024 / 1024}
+
+
+def convert_rusage_mb_to_lsf_unit(rusage_mb):
+    """Convert a dialog MB value into LSF_UNIT_FOR_LIMITS units for bmod."""
+
+    unit = common_lsf.get_lsf_unit_for_limits(timeout=10) or 'MB'
+    value = float(rusage_mb) * RUSAGE_UNIT_FACTOR.get(unit, 1)
+
+    if value >= 1:
+        return int(round(value))
+
+    # Sub-unit values (GB/TB clusters) must not round to 0; keep enough
+    # decimals to stay within 1% of the requested MB.
+    return float('%.6g' % value)
+
+
+def queues_detail_command(selected_queues):
+    """Build the "bqueues -l" command for real queues.
+
+    'ALL' is a synthetic aggregate entry in the QUEUES combo, not a real LSF
+    queue name; passing it to "bqueues -l" only prints "ALL: No such queue".
+    Returns None when the selection holds no real queue.
+    """
+    queue_list = [queue for queue in selected_queues if queue != 'ALL']
+
+    if not queue_list:
+        return None
+
+    return 'bqueues -l ' + ' '.join(queue_list)
 
 
 class LsfPanel(PanelBase):
@@ -122,8 +344,13 @@ class LsfPanel(PanelBase):
         common.bprint('Checking cluster information ...', date_format='%Y-%m-%d %H:%M:%S')
         (self.tool, self.cluster) = self.check_cluster_info()
 
-        # Reload cluster-specific config_lsf if exists
-        common_config.reload_config_for_cluster(self.cluster)
+        # Reload cluster-specific config_lsf if exists. Rebind the module-level
+        # name: the returned module is a new object
+        global config_lsf
+        reloaded_config_lsf = common_config.reload_config_for_cluster(self.cluster)
+
+        if reloaded_config_lsf is not None:
+            config_lsf = reloaded_config_lsf
 
         # Set db_path. Defaults to config_lsf.db_path (e.g. <prefix>/db/lsf);
         # when a cluster is detected, scope to <db_path>/<cluster>. This
@@ -179,16 +406,8 @@ class LsfPanel(PanelBase):
                              'host_group': {'fetch': lambda: common_lsf.get_host_group_info(), 'attr': 'host_group_dic', 'update_second': 0},
                              'bhosts_load': {'fetch': lambda: common_lsf.get_bhosts_load_info(), 'attr': 'bhosts_load_dic', 'update_second': 0}}
 
-        # With --jobid, mark every entry as freshly updated so fresh_lsf_info()
-        # does not re-run the LSF commands at startup
-        if self.specified_job:
-            current_second = int(time.time())
-
-            for item in self.lsf_info_dic.keys():
-                self.lsf_info_dic[item]['update_second'] = current_second
-
-        # Generate GUI (creates tab placeholders; the initial visible tab is
-        # built eagerly in init_ui, the rest lazily on first click)
+        # Generate GUI (creates tab placeholders only; every tab is built
+        # lazily when first activated)
         self.init_ui()
 
         common.bprint('lsfMonitor is ready.', date_format='%Y-%m-%d %H:%M:%S')
@@ -226,7 +445,9 @@ class LsfPanel(PanelBase):
         if self.specified_user:
             self._ensure_inner_tab_built(self.jobs_tab)
 
-            if hasattr(self, 'jobs_tab_user_line'):
+            # gen_jobs_tab already fills the user line and queries the table,
+            # so only re-query when the line is not yet set to this value
+            if hasattr(self, 'jobs_tab_user_line') and self.jobs_tab_user_line.text() != str(self.specified_user):
                 self.jobs_tab_user_line.setText(str(self.specified_user))
                 self.gen_jobs_tab_table()
 
@@ -298,23 +519,41 @@ class LsfPanel(PanelBase):
     def fresh_lsf_info(self, lsf_info):
         """
         Get LSF information with functions on common_lsf.
-        If the information is updated in 30 seconds, will not update it again.
+        If the information is updated within LSF_INFO_CACHE_SECOND, reuse it.
         """
         if lsf_info in self.lsf_info_dic:
             current_second = int(time.time())
+            info = self.lsf_info_dic[lsf_info]
 
-            if current_second - self.lsf_info_dic[lsf_info]['update_second'] > 30:
+            # update_second == 0 means "never fetched"; a legitimately empty
+            # result keeps its timestamp so it is not re-fetched every time
+            if (info['update_second'] == 0
+                    or current_second - info['update_second'] > LSF_INFO_CACHE_SECOND):
                 common.bprint(f'Loading LSF {lsf_info} information ...', date_format='%Y-%m-%d %H:%M:%S')
                 my_show_message = ShowMessage('Info', f'Loading LSF {lsf_info} information ...', persistent=True)
                 my_show_message.start()
 
-                info = self.lsf_info_dic[lsf_info]
-                setattr(self, info['attr'], info['fetch']())
-                info['update_second'] = current_second
+                try:
+                    fetched = info['fetch']()
 
-                time.sleep(0.01)
-                my_show_message.terminate()
-                my_show_message.wait(3000)
+                    # A fetch that reports its own failure must not replace good
+                    # data with the failure payload: the red "out of memory"
+                    # rendering reads this dict host by host and an empty one
+                    # paints every host red. The timestamp is "last success",
+                    # not "last attempt": leaving it alone retries on the next
+                    # refresh instead of freezing the empty/stale state for the
+                    # whole cache window.
+                    if isinstance(fetched, dict) and fetched.get('_fetch_failed'):
+                        common.bprint(f'LSF {lsf_info} fetch failed; keeping previous data and retrying next refresh.',
+                                      date_format='%Y-%m-%d %H:%M:%S', level='Warning')
+                    else:
+                        setattr(self, info['attr'], fetched)
+                        info['update_second'] = current_second
+
+                    time.sleep(0.01)
+                finally:
+                    my_show_message.terminate()
+                    my_show_message.wait(3000)
 
     def _parse_queue_full_name(self, full_name):
         """
@@ -349,11 +588,11 @@ class LsfPanel(PanelBase):
 
     def init_ui(self):
         """
-        Create placeholder QWidgets for every inner tab, add them to main_tab
-        (so the tab bar is fully visible), then build ONLY the tab that will
-        be shown first. Heavy tabs (HOSTS/USERS/QUEUES/UTILIZATION)
-        are registered for lazy construction via ``_register_lazy_tab`` so that
-        their LSF command invocations do not run at startup.
+        Create placeholder QWidgets for every inner tab and add them to
+        main_tab (so the tab bar is fully visible). Every tab is registered
+        for lazy construction via ``_register_lazy_tab``: on_first_show()
+        switches to the entry tab, which builds only that tab. No LSF command
+        runs at startup.
         """
         # main_tab is provided by PanelBase; menubar is contributed by
         # register_menubar_actions() onto the host MainWindow. AI tab is owned
@@ -379,43 +618,11 @@ class LsfPanel(PanelBase):
         self.main_tab.addTab(self.queues_tab, TAB_QUEUES)
         self.main_tab.addTab(self.utilization_tab, TAB_UTILIZATION)
 
-        # Decide which tab to build eagerly (the initial visible tab)
-        # All other tabs are registered for lazy build on first click
-        if self.specified_job:
-            initial_tab = self.job_tab
-            initial_builder = self.gen_job_tab
-        elif self.specified_user:
-            initial_tab = self.jobs_tab
-            initial_builder = self.gen_jobs_tab
-        elif self.specified_tab:
-            tab_map = {
-                TAB_JOB: (self.job_tab, self.gen_job_tab),
-                TAB_JOBS: (self.jobs_tab, self.gen_jobs_tab),
-                TAB_HOSTS: (self.hosts_tab, self.gen_hosts_tab),
-                TAB_LOAD: (self.load_tab, self.gen_load_tab),
-                TAB_USERS: (self.users_tab, self.gen_users_tab),
-                TAB_QUEUES: (self.queues_tab, self.gen_queues_tab),
-                TAB_UTILIZATION: (self.utilization_tab, self.gen_utilization_tab),
-            }
-
-            if self.specified_tab in tab_map:
-                initial_tab, initial_builder = tab_map[self.specified_tab]
-            else:
-                initial_tab = self.jobs_tab
-                initial_builder = self.gen_jobs_tab
-        else:
-            initial_tab = self.jobs_tab
-            initial_builder = self.gen_jobs_tab
-
-        # Build the initial tab eagerly
-        common.bprint('Generating {} tab ...'.format(
-            self.main_tab.tabText(self.main_tab.indexOf(initial_tab))
-        ), date_format='%Y-%m-%d %H:%M:%S')
-        initial_builder()
-
-        # Register every OTHER tab for lazy construction. We detect whether a
-        # tab has already been built by checking if its layout is set (every
-        # gen_*_tab method calls tab.setLayout before returning)
+        # Every tab is registered for lazy construction: on_first_show switches
+        # to the entry tab, which triggers its build. Constructing the panel
+        # must not run any LSF command. We detect whether a tab has already
+        # been built by checking if its layout is set (every gen_*_tab method
+        # calls tab.setLayout before returning)
         lazy_specs = [
             (self.job_tab, self.gen_job_tab, TAB_JOB),
             (self.jobs_tab, self.gen_jobs_tab, TAB_JOBS),
@@ -427,9 +634,6 @@ class LsfPanel(PanelBase):
         ]
 
         for tab_widget, gen_method, tab_name in lazy_specs:
-            if tab_widget is initial_tab:
-                continue
-
             if tab_widget.layout() is None:
                 self._register_lazy_tab(tab_widget, self._make_lazy_builder(gen_method, tab_name))
 
@@ -467,15 +671,14 @@ class LsfPanel(PanelBase):
         if specified_tab not in tab_dic:
             return
 
-        self.main_tab.setCurrentWidget(tab_dic[specified_tab])
+        # Build explicitly: setCurrentWidget emits currentChanged only when the
+        # index changes, and the entry tab may already be current
+        tab_widget = tab_dic[specified_tab]
+        self._ensure_inner_tab_built(tab_widget)
+        self.main_tab.setCurrentWidget(tab_widget)
 
     def cleanup(self):
         """Stop panel-owned background threads on application exit."""
-        old_thread = getattr(self, 'my_check_issue_reason', None)
-
-        if old_thread is not None and old_thread.isRunning():
-            old_thread.stop()
-
         self._close_kill_notice()
 
     def register_menubar_actions(self, menubar, shared_menus=None):
@@ -485,7 +688,6 @@ class LsfPanel(PanelBase):
         """
         file_menu = shared_menus['File']
         setup_menu = shared_menus['Setup']
-        function_menu = shared_menus['Function']
         help_menu = shared_menus['Help']
 
         # ---- File (LSF exports) ----
@@ -527,19 +729,19 @@ class LsfPanel(PanelBase):
         setup_menu.addAction(self.enable_utilization_detail_action)
 
         # ---- Function (LSF) ----
-        check_pend_reason_action = QAction('Check LSF Pend reason', self)
-        check_pend_reason_action.setIcon(QIcon(str(os.environ['LSFMONITOR_INSTALL_PATH']) + '/data/pictures/pend.png'))
-        check_pend_reason_action.triggered.connect(self.check_pend_reason)
-        check_slow_reason_action = QAction('Check LSF Slow reason', self)
-        check_slow_reason_action.setIcon(QIcon(str(os.environ['LSFMONITOR_INSTALL_PATH']) + '/data/pictures/slow.png'))
-        check_slow_reason_action.triggered.connect(self.check_slow_reason)
-        check_fail_reason_action = QAction('Check LSF Fail reason', self)
-        check_fail_reason_action.setIcon(QIcon(str(os.environ['LSFMONITOR_INSTALL_PATH']) + '/data/pictures/fail.png'))
-        check_fail_reason_action.triggered.connect(self.check_fail_reason)
+        # Usage dashboard: admin only (config.py administrators, default "root").
+        # Greyed out for non-admins instead of hidden so users can see the
+        # feature exists and why it is unavailable
+        function_menu = shared_menus['Function']
+        from gui.usage_dashboard_dialog import is_administrator
 
-        function_menu.addAction(check_pend_reason_action)
-        function_menu.addAction(check_slow_reason_action)
-        function_menu.addAction(check_fail_reason_action)
+        usage_dashboard_action = QAction('Usage dashboard', self)
+        usage_dashboard_action.triggered.connect(self.show_usage_dashboard)
+
+        if not is_administrator(USER):
+            usage_dashboard_action.setEnabled(False)
+
+        function_menu.addAction(usage_dashboard_action)
 
         # ---- Help (application-level, owned by LSF panel) ----
         version_action = QAction('Version', self)
@@ -579,56 +781,14 @@ class LsfPanel(PanelBase):
             else:
                 self.utilization_tab_begin_date_edit.setDate(QDate.currentDate().addMonths(-1))
 
-    def _stop_check_issue_reason_thread(self):
-        """Stop any running check_issue_reason thread before starting a new one.
-
-        Returns False when the old thread cannot be stopped; the caller must
-        not start a new one then, because rebinding the reference would destroy
-        a live QThread and abort the process.
+    def show_usage_dashboard(self):
         """
-        old_thread = getattr(self, 'my_check_issue_reason', None)
-
-        if old_thread is None or not old_thread.isRunning():
-            return True
-
-        old_thread.stop()
-
-        if old_thread.isRunning():
-            common.bprint('Previous issue-reason window is still running, skipped.', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
-
-            return False
-
-        return True
-
-    def check_pend_reason(self, job=''):
+        Open the admin Usage dashboard dialog (launch stats + sampler freshness).
         """
-        Call a separate script to check job pend reason.
-        """
-        if not self._stop_check_issue_reason_thread():
-            return
+        from gui.usage_dashboard_dialog import UsageDashboardDialog
 
-        self.my_check_issue_reason = CheckIssueReason(job=job, issue='PEND')
-        self.my_check_issue_reason.start()
-
-    def check_slow_reason(self, job=''):
-        """
-        Call a separate script to check job slow reason.
-        """
-        if not self._stop_check_issue_reason_thread():
-            return
-
-        self.my_check_issue_reason = CheckIssueReason(job=job, issue='SLOW')
-        self.my_check_issue_reason.start()
-
-    def check_fail_reason(self, job=''):
-        """
-        Call a separate script to check job fail reason.
-        """
-        if not self._stop_check_issue_reason_thread():
-            return
-
-        self.my_check_issue_reason = CheckIssueReason(job=job, issue='FAIL')
-        self.my_check_issue_reason.start()
+        dialog = UsageDashboardDialog(self)
+        dialog.exec_()
 
     def show_version(self):
         """
@@ -659,7 +819,7 @@ class LsfPanel(PanelBase):
    license_monitor   License GUI
    license_sample    License 数据采样
 
-Made with ❤️  by liyanqing.1987
+Made with ❤️  by LiYanqing
 反馈：liyanqing1987@163.com"""
 
         QMessageBox.about(self, 'lsfMonitor', about_message)
@@ -759,9 +919,9 @@ Made with ❤️  by liyanqing.1987
         job_tab_kill_button = QPushButton('Kill', self.job_tab_frame0)
         job_tab_kill_button.clicked.connect(self.kill_job_on_job_tab)
 
-        # "Trace" button
-        job_tab_trace_button = QPushButton('Trace', self.job_tab_frame0)
-        job_tab_trace_button.clicked.connect(lambda: self.trace_job())
+        # "Analyze" button (jumps to the AI panel's ANALYZE/JOB report)
+        job_tab_analyze_button = QPushButton('Analyze', self.job_tab_frame0)
+        job_tab_analyze_button.clicked.connect(lambda: self.analyze_job_with_ai())
 
         # self.job_tab_frame0 - Grid
         job_tab_frame0_grid = QGridLayout()
@@ -769,14 +929,14 @@ Made with ❤️  by liyanqing.1987
         # Row 0: "Job" label + input (input stretches to fill remaining width)
         job_tab_frame0_grid.addWidget(job_tab_job_label, 0, 0)
         job_tab_frame0_grid.addWidget(self.job_tab_job_line, 0, 1)
-        # Row 1: Check / Kill / Trace — three buttons equally share the width
+        # Row 1: Check / Kill / Analyze — three buttons equally share the width
         # (no trailing spacer, so they stretch uniformly across the row)
         from PyQt5.QtWidgets import QHBoxLayout
         job_tab_btn_row = QHBoxLayout()
         job_tab_btn_row.setSpacing(10)
         job_tab_btn_row.addWidget(job_tab_check_button, 1)
         job_tab_btn_row.addWidget(job_tab_kill_button, 1)
-        job_tab_btn_row.addWidget(job_tab_trace_button, 1)
+        job_tab_btn_row.addWidget(job_tab_analyze_button, 1)
         job_tab_frame0_grid.addLayout(job_tab_btn_row, 1, 0, 1, 2)
 
         job_tab_frame0_grid.setColumnStretch(0, 0)
@@ -1038,74 +1198,104 @@ Made with ❤️  by liyanqing.1987
         my_show_message = ShowMessage('Info', f'Getting LSF job information for "{current_job}" ...', persistent=True)
         my_show_message.start()
 
-        self.job_tab_current_job_dic = common_lsf.get_bjobs_uf_info(command='bjobs -UF ' + str(current_job))
+        try:
+            self.job_tab_current_job_dic = common_lsf.get_bjobs_uf_info(command='bjobs -UF ' + shlex.quote(str(current_job)))
 
-        if not self.job_tab_current_job_dic:
-            job_db_path = str(self.cluster_db_path) + '/job'
+            if not self.job_tab_current_job_dic:
+                job_db_path = str(self.cluster_db_path) + '/job'
 
-            if os.path.exists(job_db_path):
-                select_condition = 'WHERE job="' + str(current_job) + '"'
-                job_finished_date_db_list = list(os.listdir(job_db_path))
+                if os.path.exists(job_db_path):
+                    select_condition = history_where_condition(self.job_tab_current_job)
+                    job_finished_date_db_list = list(os.listdir(job_db_path))
 
-                for job_finished_date_db in job_finished_date_db_list[::-1]:
-                    job_finished_date_db = str(job_db_path) + '/' + str(job_finished_date_db)
+                    for job_finished_date_db in job_finished_date_db_list[::-1]:
+                        job_finished_date_db = str(job_db_path) + '/' + str(job_finished_date_db)
 
-                    if os.path.exists(job_finished_date_db):
-                        common.bprint(f'Searching for "{job_finished_date_db}" ...', indent=4, date_format='%Y-%m-%d %H:%M:%S')
-                        (job_finished_date_db_connect_result, job_finished_date_db_conn) = common_sqlite3.connect_db_file(job_finished_date_db)
+                        if os.path.exists(job_finished_date_db):
+                            common.bprint(f'Searching for "{job_finished_date_db}" ...', indent=4, date_format='%Y-%m-%d %H:%M:%S')
+                            (job_finished_date_db_connect_result, job_finished_date_db_conn) = common_sqlite3.connect_db_file(job_finished_date_db)
 
-                        if job_finished_date_db_connect_result == 'failed':
-                            common.bprint(f'Failed on connecting job database file "{job_finished_date_db}".', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
-                        else:
-                            finished_job_list = common_sqlite3.get_sql_table_key_list(job_finished_date_db, job_finished_date_db_conn, 'job', 'job')
+                            if job_finished_date_db_connect_result == 'failed':
+                                common.bprint(f'Failed on connecting job database file "{job_finished_date_db}".', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
+                            else:
+                                finished_job_list = common_sqlite3.get_sql_table_key_list(job_finished_date_db, job_finished_date_db_conn, 'job', 'job')
 
-                            if current_job in finished_job_list:
-                                job_tab_current_job_dic = common_sqlite3.get_sql_table_data(job_finished_date_db, job_finished_date_db_conn, 'job', ['job', 'job_name', 'job_description', 'user', 'project', 'status', 'interactive_mode', 'queue', 'command', 'submitted_from', 'submitted_time', 'cwd', 'processors_requested', 'requested_resources', 'span_hosts', 'rusage_mem', 'specified_hosts', 'started_on', 'started_time', 'finished_time', 'exit_code', 'term_signal', 'cpu_time', 'idle_factor', 'mem', 'swap', 'run_limit', 'pids', 'max_mem', 'avg_mem', 'pending_reasons', 'job_info'], select_condition)
+                                if any(history_job_matches(self.job_tab_current_job, key) for key in finished_job_list):
+                                    job_tab_current_job_dic = common_sqlite3.get_sql_table_data(job_finished_date_db, job_finished_date_db_conn, 'job', ['job', 'job_name', 'job_description', 'user', 'project', 'status', 'interactive_mode', 'queue', 'command', 'submitted_from', 'submitted_time', 'cwd', 'processors_requested', 'requested_resources', 'span_hosts', 'rusage_mem', 'specified_hosts', 'started_on', 'started_time', 'finished_time', 'exit_code', 'term_signal', 'cpu_time', 'idle_factor', 'mem', 'swap', 'run_limit', 'pids', 'max_mem', 'avg_mem', 'pending_reasons', 'job_info'], select_condition)
 
-                                if job_tab_current_job_dic:
-                                    self.job_tab_current_job_dic[current_job] = {}
+                                    if job_tab_current_job_dic:
+                                        # One row per matching job id: a base id can
+                                        # hit its own row plus every array element
+                                        self.job_tab_current_job_dic = {}
+                                        row_count = min(len(job_tab_current_job_dic[key]) for key in job_tab_current_job_dic)
 
-                                    for key in job_tab_current_job_dic:
-                                        self.job_tab_current_job_dic[current_job][key] = job_tab_current_job_dic[key][0]
+                                        for i in range(row_count):
+                                            job_key = job_tab_current_job_dic['job'][i]
+                                            self.job_tab_current_job_dic[job_key] = {key: job_tab_current_job_dic[key][i] for key in job_tab_current_job_dic}
+
+                                        # A base id returns only element rows; alias it
+                                        # so the map below and the frame updaters find it
+                                        alias_history_base_id(self.job_tab_current_job_dic,
+                                                              self.job_tab_current_job)
+
+                                    job_finished_date_db_conn.close()
+                                    break
 
                                 job_finished_date_db_conn.close()
-                                break
-
-                            job_finished_date_db_conn.close()
-
-        if not self.job_tab_current_job_dic:
-            # Must stop the prompt thread before returning: letting the local
-            # QThread be GC'd while still running aborts the process with
-            # "QThread: Destroyed while thread is still running"
+        finally:
             my_show_message.terminate()
             my_show_message.wait(3000)
+
+        if not self.job_tab_current_job_dic:
+            # The try/finally above already stopped the prompt thread.
             warning_message = 'Not find job information for job "' + str(current_job) + '" on JOB tab.'
             self.gui_warning(warning_message)
             return
 
+        if self.job_tab_current_job not in self.job_tab_current_job_dic:
+            # Array jobs: "bjobs -UF <base id>" returns only the alive element
+            # keys ("123[1]"), so a wrong or finished index ("123[5]") leaves
+            # the dict non-empty but without the requested key. The prompt was
+            # already stopped by the try/finally above.
+            available_jobs = ' '.join(sorted(self.job_tab_current_job_dic.keys())[:10])
+            warning_message = ('Not find job information for job "' + str(self.job_tab_current_job) + '" on JOB tab.\n'
+                               'Maybe a wrong index or the element has finished. Available: ' + available_jobs)
+            self.gui_warning(warning_message)
+            return
+
         # Update JOB tab with latest job info
-        my_show_message.terminate()
-        my_show_message.wait(3000)
         my_show_message = ShowMessage('Info', 'Rendering job information ...', persistent=True)
         my_show_message.start()
-        self.update_job_tab_frame1()
-        self.update_job_tab_frame2()
-        self.update_job_tab_frame3()
 
-        time.sleep(0.01)
-        my_show_message.terminate()
-        my_show_message.wait(3000)
+        try:
+            self.update_job_tab_frame1()
+            self.update_job_tab_frame2()
+            self.update_job_tab_frame3()
+            time.sleep(0.01)
+        finally:
+            my_show_message.terminate()
+            my_show_message.wait(3000)
 
     def kill_job_on_job_tab(self):
         """
         Kill job, notify the user and refresh the JOB tab.
         """
-        # Never pass unvalidated input to bkill (run_command uses a shell)
-        if not re.match(r'^\d+(\[\d+\])?$', self.job_tab_current_job or ''):
+        # Kill what the user SEES, not the last Checked job: read the input
+        # line fresh so "Check 123, edit to 456, click Kill" kills 456 and
+        # never silently targets a different job than the one on screen
+        jobid = self.job_tab_job_line.text().strip()
+
+        # Never pass unvalidated input to bkill (run_command uses a shell).
+        # Job id 0 is rejected: "bkill 0" kills ALL of the user's unfinished
+        # jobs (same rule as bmonitor_cli._validate_jobid).
+        if not re.match(r'^[1-9]\d*(\[\d+\])?$', jobid):
             self.gui_warning('No valid job is specified on JOB tab.')
             return
 
-        jobid = self.job_tab_current_job
+        # The killed job IS the current job now; keep the cache in sync so the
+        # post-kill report/refresh guards (job_tab_current_job != jobid) do
+        # not swallow the result of a kill issued without a prior Check
+        self.job_tab_current_job = jobid
         (return_code, output_text) = self.kill_job(jobid)
         detail = output_text.strip()
 
@@ -1123,7 +1313,14 @@ Made with ❤️  by liyanqing.1987
                                 f'Failed on killing job {jobid}.\n\n'
                                 f'{detail or f"bkill exited with return code {return_code}."}')
 
-        # Poll either way: the real bjobs state is what the user cares about
+            # bkill was REJECTED (bad jobid, no permission ...): polling bjobs
+            # would end in "left bjobs" and get rendered as a bogus "KILLED"
+            # state, overwriting the failure dialog; keep the last checked job
+            # on screen instead
+            return
+
+        # Poll only after an accepted kill: the real bjobs state is what the
+        # user cares about
         self.refresh_job_after_kill(jobid, 0)
 
     def _schedule_job_kill_report(self, jobid, bkill_detail):
@@ -1144,7 +1341,7 @@ Made with ❤️  by liyanqing.1987
             return
 
         try:
-            job_dic = common_lsf.get_bjobs_uf_info(command='bjobs -UF ' + str(jobid))
+            job_dic = common_lsf.get_bjobs_uf_info(command='bjobs -UF ' + shlex.quote(str(jobid)))
         except Exception as warning:
             common.bprint(f'Failed on checking job "{jobid}" after kill: {warning}',
                           date_format='%Y-%m-%d %H:%M:%S', level='Warning')
@@ -1203,7 +1400,7 @@ Made with ❤️  by liyanqing.1987
             return
 
         try:
-            job_dic = common_lsf.get_bjobs_uf_info(command='bjobs -UF ' + str(jobid))
+            job_dic = common_lsf.get_bjobs_uf_info(command='bjobs -UF ' + shlex.quote(str(jobid)))
         except Exception as warning:
             common.bprint(f'Failed on refreshing job "{jobid}" after kill: {warning}',
                           date_format='%Y-%m-%d %H:%M:%S', level='Warning')
@@ -1228,8 +1425,8 @@ Made with ❤️  by liyanqing.1987
                 return
 
             self._close_kill_notice()
-            self.job_tab_job_info_text.appendPlainText(
-                f'\n[lsfMonitor] Job {jobid} has not exited yet after the kill request; '
+            self.job_tab_job_info_text.append(
+                f'[lsfMonitor] Job {jobid} has not exited yet after the kill request; '
                 'click Check for the latest state.')
 
             return
@@ -1247,8 +1444,8 @@ Made with ❤️  by liyanqing.1987
         self.update_job_tab_frame2(init=init_mode)
         self.update_job_tab_frame3(init=init_mode)
         self.job_tab_status_line.setText('KILLED')
-        self.job_tab_job_info_text.appendPlainText(
-            f'\n[lsfMonitor] Job {jobid} is no longer listed by bjobs; it has been killed.')
+        self.job_tab_job_info_text.append(
+            f'[lsfMonitor] Job {jobid} is no longer listed by bjobs; it has been killed.')
 
     def _schedule_job_refresh(self, jobid, attempt):
         """Schedule the next post-kill refresh.
@@ -1278,7 +1475,7 @@ Made with ❤️  by liyanqing.1987
         if jobid:
             common.bprint(f'Kill job "{jobid}".', date_format='%Y-%m-%d %H:%M:%S')
 
-            command = 'bkill ' + str(jobid)
+            command = 'bkill ' + shlex.quote(str(jobid))
             (return_code, stdout, stderr) = common.run_command(command)
             parts_list = []
 
@@ -1300,27 +1497,30 @@ Made with ❤️  by liyanqing.1987
 
         return -1, ''
 
-    def trace_job(self, jobid='', job_status=''):
+    def analyze_job_with_ai(self, jobid=''):
         """
-        Trace job pend/slow/fail reason.
+        Jump to AI > ANALYZE > JOB, prefill the job id and start the analysis.
+        Replaces the old local Trace popup: one AI report covers PEND/SLOW/FAIL.
         """
         if not jobid:
-            jobid = self.job_tab_current_job
+            # getattr fallback: the Function-menu entry can fire before the
+            # lazy-built JOB tab has created job_tab_current_job
+            jobid = getattr(self, 'job_tab_current_job', '')
 
         if not jobid:
-            common.bprint('No job is selected, cannot trace job.', level='Warning')
+            common.bprint('No job is selected, cannot analyze job.', level='Warning')
             return
 
-        if not job_status:
-            job_status = self.job_tab_current_job_dic.get(jobid, {}).get('status', '')
+        ai_panel = self.context.ai_panel
 
-        if jobid:
-            if job_status == 'PEND':
-                self.check_pend_reason(job=jobid)
-            elif job_status == 'RUN':
-                self.check_slow_reason(job=jobid)
-            elif (job_status == 'DONE') or (job_status == 'EXIT'):
-                self.check_fail_reason(job=jobid)
+        if ai_panel is None:
+            common.bprint('AI panel is not available, cannot analyze job.', level='Warning')
+            return
+
+        if self.context.show_panel is not None:
+            self.context.show_panel('ai')
+
+        ai_panel.analyze_job(jobid)
 
     def _fill_line_edit(self, line_edit, value, init):
         if init:
@@ -1374,8 +1574,11 @@ Made with ❤️  by liyanqing.1987
         self.job_tab_job_info_text.clear()
 
         if not init:
-            self.job_tab_job_info_text.insertPlainText(self.job_tab_current_job_dic[self.job_tab_current_job]['job_info'])
-            common_pyqt5.text_edit_visible_position(self.job_tab_job_info_text, 'Start')
+            job_dic = self.job_tab_current_job_dic.get(self.job_tab_current_job) or {}
+
+            if job_dic:
+                self.job_tab_job_info_text.insertPlainText(job_dic.get('job_info', ''))
+                common_pyqt5.text_edit_visible_position(self.job_tab_job_info_text, 'Start')
 
     def get_job_mem_list(self):
         """
@@ -1547,7 +1750,9 @@ Made with ❤️  by liyanqing.1987
         self.job_tab_idle_factor_canvas.draw()
 
         if not init:
-            if self.job_tab_current_job_dic[self.job_tab_current_job]['status'] != 'PEND':
+            job_dic = self.job_tab_current_job_dic.get(self.job_tab_current_job) or {}
+
+            if job_dic and job_dic.get('status') != 'PEND':
                 (runtime_list, mem_list) = self.get_job_mem_list()
 
                 if runtime_list and mem_list:
@@ -1731,7 +1936,7 @@ Made with ❤️  by liyanqing.1987
             self.jobs_tab_table.setColumnWidth(1, 130)     # min 74
             self.jobs_tab_table.setColumnWidth(2, 88)      # min 88
             self.jobs_tab_table.setColumnWidth(3, 120)     # min 87
-            self.jobs_tab_table.setColumnWidth(4, 140)     # min 74
+            self.jobs_tab_table.setColumnWidth(4, 155)     # min 74; 155 fits bold "ic-eman-runner-02" (136px + 16px padding)
             self.jobs_tab_table.setColumnWidth(5, 165)     # min 95
             self.jobs_tab_table.setColumnWidth(6, 69)      # min 69
             self.jobs_tab_table.setColumnWidth(7, 73)      # min 73
@@ -1839,227 +2044,241 @@ Made with ❤️  by liyanqing.1987
         my_show_message = ShowMessage('Info', 'Loading LSF jobs information ...', persistent=True)
         my_show_message.start()
 
-        if resolved_user_list and not use_fallback_user_filter:
-            # Fast path: query each resolved user, merge into one job_dic
-            job_dic = {}
+        try:
 
-            for resolved_user in resolved_user_list:
-                per_user_command = str(command) + ' -u ' + str(resolved_user)
-                per_user_job_dic = common_lsf.get_bjobs_uf_info(per_user_command)
-                job_dic.update(per_user_job_dic)
-        else:
-            job_dic = common_lsf.get_bjobs_uf_info(command)
+            if resolved_user_list and not use_fallback_user_filter:
+                # Fast path: query each resolved user, merge into one job_dic
+                job_dic = {}
 
-        time.sleep(0.01)
-        my_show_message.terminate()
-        my_show_message.wait(3000)
+                for resolved_user in resolved_user_list:
+                    per_user_command = str(command) + ' -u ' + str(resolved_user)
+                    per_user_job_dic = common_lsf.get_bjobs_uf_info(per_user_command)
+                    job_dic.update(per_user_job_dic)
+            else:
+                job_dic = common_lsf.get_bjobs_uf_info(command)
+
+            time.sleep(0.01)
+
+        finally:
+            my_show_message.terminate()
+            my_show_message.wait(3000)
+
         # Same persistent flag: rendering a large jobs table can take a while,
         # keep the prompt visible until the final terminate() at method end
         my_show_message = ShowMessage('Info', 'Rendering jobs table ...', persistent=True)
         my_show_message.start()
 
-        # Filter job_dic
-        job_list = list(job_dic.keys())
+        try:
 
-        # On the slow -u all path, resolve specified_user_list once:
-        # exact-preferred (exact match wins; fuzzy only when no exact match)
-        # matched_user_list is [] when no keyword matched any job user, which
-        # (combined with the filter below) correctly yields an empty result
-        matched_user_list = []
+            # Filter job_dic
+            job_list = list(job_dic.keys())
 
-        if need_python_filter and specified_user_list:
-            all_job_user_list = list({job_dic[job]['user'] for job in job_dic.keys()})
-            matched_user_list = common.match_exact_or_fuzzy(specified_user_list, all_job_user_list)
+            # On the slow -u all path, resolve specified_user_list once:
+            # exact-preferred (exact match wins; fuzzy only when no exact match)
+            # matched_user_list is [] when no keyword matched any job user, which
+            # (combined with the filter below) correctly yields an empty result
+            matched_user_list = []
 
-        matched_host_list = []
+            if need_python_filter and specified_user_list:
+                all_job_user_list = list({job_dic[job]['user'] for job in job_dic.keys()})
+                matched_user_list = common.match_exact_or_fuzzy(specified_user_list, all_job_user_list)
 
-        if specified_host_list and ('ALL' not in specified_host_list):
-            self.fresh_lsf_info('bhosts')
-            all_host_list = self.bhosts_dic.get('HOST_NAME', []) if 'HOST_NAME' in self.bhosts_dic else []
-            matched_host_list = common.match_exact_or_fuzzy(specified_host_list, all_host_list)
-
-        # Ensure host_group info is fresh for the Group filter below
-        self.fresh_lsf_info('host_group')
-
-        for job in job_list:
-            # Filter with specified_user_list on the slow -u all path (the fast
-            # path already queried each user's jobs directly).
-            # matched_user_list is empty when nothing matched → every job is
-            # dropped → empty result
-            if need_python_filter and specified_user_list and (job_dic[job]['user'] not in matched_user_list):
-                del job_dic[job]
-                continue
-
-            if ('ALL' not in specified_status_list) and (job_dic[job]['status'] not in specified_status_list):
-                del job_dic[job]
-                continue
-
-            if ('ALL' not in specified_queue_list) and (len(specified_queue_list) >= 1) and (job_dic[job]['queue'] not in specified_queue_list):
-                del job_dic[job]
-                continue
+            matched_host_list = []
 
             if specified_host_list and ('ALL' not in specified_host_list):
-                started_on_list = common_lsf.get_exec_host_list(job_dic[job]['started_on'])
-                find_host = any(host in matched_host_list for host in started_on_list)
+                self.fresh_lsf_info('bhosts')
+                all_host_list = self.bhosts_dic.get('HOST_NAME', []) if 'HOST_NAME' in self.bhosts_dic else []
+                matched_host_list = common.match_exact_or_fuzzy(specified_host_list, all_host_list)
 
-                if not find_host:
+            # Ensure host_group info is fresh for the Group filter below
+            self.fresh_lsf_info('host_group')
+
+            for job in job_list:
+                # Filter with specified_user_list on the slow -u all path (the fast
+                # path already queried each user's jobs directly).
+                # matched_user_list is empty when nothing matched → every job is
+                # dropped → empty result
+                if need_python_filter and specified_user_list and (job_dic[job]['user'] not in matched_user_list):
                     del job_dic[job]
                     continue
 
-            # Filter with specified_group_list: keep the job if any of its
-            # execution hosts belongs to a selected host group
-            if ('ALL' not in specified_group_list) and (len(specified_group_list) >= 1):
-                find_group = False
-                # get_exec_host_list strips the "N*" slot prefix and splits the
-                # comma-joined multi-host string ('cmp01,cmp02') into host names
-                started_on_list = common_lsf.get_exec_host_list(job_dic[job]['started_on'])
-
-                for started_host in started_on_list:
-                    if started_host in self.host_group_dic:
-                        for specified_group in specified_group_list:
-                            if specified_group in self.host_group_dic[started_host]:
-                                find_group = True
-                                break
-
-                    if find_group:
-                        break
-
-                if not find_group:
+                if ('ALL' not in specified_status_list) and (job_dic[job]['status'] not in specified_status_list):
                     del job_dic[job]
                     continue
 
-        # Fill self.jobs_tab_table items
-        self.jobs_tab_table.setRowCount(0)
-        self.jobs_tab_table.setRowCount(len(job_dic.keys()))
+                if ('ALL' not in specified_queue_list) and (len(specified_queue_list) >= 1) and (job_dic[job]['queue'] not in specified_queue_list):
+                    del job_dic[job]
+                    continue
 
-        # Snapshot the job ids: the table below is filled by index, so the
-        # iteration order must stay fixed while the loop runs
-        job_list = list(job_dic.keys())
+                if specified_host_list and ('ALL' not in specified_host_list):
+                    started_on_list = common_lsf.get_exec_host_list(job_dic[job]['started_on'])
+                    find_host = any(host in matched_host_list for host in started_on_list)
 
-        for i in range(len(job_list)):
-            # Fill "Job" item
-            job = job_list[i]
-            j = 0
-            item = QTableWidgetItem(job)
-            item.setFont(QFont('song', 9, QFont.Bold))
-            self.jobs_tab_table.setItem(i, j, item)
+                    if not find_host:
+                        del job_dic[job]
+                        continue
 
-            # Fill "User" item
-            j = j + 1
-            item = QTableWidgetItem(job_dic[job]['user'])
-            self.jobs_tab_table.setItem(i, j, item)
+                # Filter with specified_group_list: keep the job if any of its
+                # execution hosts belongs to a selected host group
+                if ('ALL' not in specified_group_list) and (len(specified_group_list) >= 1):
+                    find_group = False
+                    # get_exec_host_list strips the "N*" slot prefix and splits the
+                    # comma-joined multi-host string ('cmp01,cmp02') into host names
+                    started_on_list = common_lsf.get_exec_host_list(job_dic[job]['started_on'])
 
-            # Fill "Status" item
-            j = j + 1
-            item = QTableWidgetItem(job_dic[job]['status'])
-            item.setFont(QFont('song', 9, QFont.Bold))
+                    for started_host in started_on_list:
+                        if started_host in self.host_group_dic:
+                            for specified_group in specified_group_list:
+                                if specified_group in self.host_group_dic[started_host]:
+                                    find_group = True
+                                    break
 
-            status = job_dic[job]['status']
+                        if find_group:
+                            break
 
-            if status == 'RUN':
-                item.setForeground(QBrush(QColor(STATUS_RUN)))
-            elif status in ('PEND', 'PSUSP', 'USUSP', 'SSUSP', 'WAIT', 'PROV'):
-                item.setForeground(QBrush(QColor(STATUS_PEND)))
-            elif status == 'DONE':
-                item.setForeground(QBrush(QColor(STATUS_DONE)))
-            elif status in ('EXIT', 'UNKWN', 'ZOMBI'):
-                item.setForeground(QBrush(QColor(STATUS_EXIT)))
+                    if not find_group:
+                        del job_dic[job]
+                        continue
 
-            self.jobs_tab_table.setItem(i, j, item)
+            # Fill self.jobs_tab_table items
+            self.jobs_tab_table.setRowCount(0)
+            self.jobs_tab_table.setRowCount(len(job_dic.keys()))
 
-            # Fill "Queue" item
-            j = j + 1
-            item = QTableWidgetItem(job_dic[job]['queue'])
-            self.jobs_tab_table.setItem(i, j, item)
+            # Snapshot the job ids: the table below is filled by index, so the
+            # iteration order must stay fixed while the loop runs
+            job_list = list(job_dic.keys())
 
-            # Fill "Host" item
-            j = j + 1
-            item = QTableWidgetItem(job_dic[job]['started_on'])
-            self.jobs_tab_table.setItem(i, j, item)
-
-            # Fill "Started" item
-            j = j + 1
-            start_time = common_lsf.switch_bjobs_uf_time(job_dic[job]['started_time'], '%Y-%m-%d %H:%M:%S')
-            item = QTableWidgetItem(start_time)
-            self.jobs_tab_table.setItem(i, j, item)
-
-            # Fill "Slot" item
-            j = j + 1
-
-            if str(job_dic[job]['processors_requested']) != '':
-                item = QTableWidgetItem()
-                item.setData(Qt.DisplayRole, int(job_dic[job]['processors_requested']))
+            for i in range(len(job_list)):
+                # Fill "Job" item
+                job = job_list[i]
+                j = 0
+                item = QTableWidgetItem(job)
+                item.setFont(QFont('song', 9, QFont.Bold))
                 self.jobs_tab_table.setItem(i, j, item)
 
-            # Fill "IDLE" item
-            j = j + 1
-            idle_value = ''
-
-            if str(job_dic[job]['idle_factor']) != '':
-                idle_value = round(float(job_dic[job]['idle_factor']), 2)
-
-            item = QTableWidgetItem()
-            item.setData(Qt.DisplayRole, idle_value)
-            self.jobs_tab_table.setItem(i, j, item)
-
-            # Fill "Rusage" item
-            j = j + 1
-            rusage_mem_value = 0
-
-            if str(job_dic[job]['rusage_mem']) != '':
-                item = QTableWidgetItem()
-                rusage_mem_value = round(float(job_dic[job]['rusage_mem']) / 1024, 1)
-                item.setData(Qt.DisplayRole, rusage_mem_value)
+                # Fill "User" item
+                j = j + 1
+                item = QTableWidgetItem(job_dic[job]['user'])
                 self.jobs_tab_table.setItem(i, j, item)
 
-            # Fill "Mem" item
-            j = j + 1
-            mem_value = ''
+                # Fill "Status" item
+                j = j + 1
+                item = QTableWidgetItem(job_dic[job]['status'])
+                item.setFont(QFont('song', 9, QFont.Bold))
 
-            if (job_dic[job]['status'] != 'DONE') and (job_dic[job]['status'] != 'EXIT'):
-                if str(job_dic[job]['mem']) != '':
-                    mem_value = round(float(job_dic[job]['mem']) / 1024, 1)
+                status = job_dic[job]['status']
 
-            item = QTableWidgetItem()
-            item.setData(Qt.DisplayRole, mem_value)
-            self.jobs_tab_table.setItem(i, j, item)
+                if status == 'RUN':
+                    item.setForeground(QBrush(QColor(STATUS_RUN)))
+                elif status in ('PEND', 'PSUSP', 'USUSP', 'SSUSP', 'WAIT', 'PROV'):
+                    # Amber, not the brand blue: PEND/queued is a "waiting,
+                    # needs attention" state, and the QUEUES PEND curve is
+                    # already amber — same concept, same colour
+                    item.setForeground(QBrush(QColor(STATUS_WARN)))
+                elif status == 'DONE':
+                    item.setForeground(QBrush(QColor(STATUS_DONE)))
+                elif status in ('EXIT', 'UNKWN', 'ZOMBI'):
+                    item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
-            if mem_value and (((not job_dic[job]['rusage_mem']) and (mem_value > 0)) or (job_dic[job]['rusage_mem'] and (mem_value > rusage_mem_value))):
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                self.jobs_tab_table.setItem(i, j, item)
 
-            # Fill "MaxMem" item
-            j = j + 1
-            max_mem_value = ''
+                # Fill "Queue" item
+                j = j + 1
+                item = QTableWidgetItem(job_dic[job]['queue'])
+                self.jobs_tab_table.setItem(i, j, item)
 
-            if str(job_dic[job]['max_mem']) != '':
-                max_mem_value = round(float(job_dic[job]['max_mem']) / 1024, 1)
+                # Fill "Host" item
+                j = j + 1
+                item = QTableWidgetItem(job_dic[job]['started_on'])
+                # Clickable (jumps to HOSTS filtered by exec host): bold, same
+                # contract as every other clickable column in this table
+                item.setFont(QFont('song', 9, QFont.Bold))
+                self.jobs_tab_table.setItem(i, j, item)
 
-            item = QTableWidgetItem()
-            item.setData(Qt.DisplayRole, max_mem_value)
-            self.jobs_tab_table.setItem(i, j, item)
+                # Fill "Started" item
+                j = j + 1
+                start_time = common_lsf.switch_bjobs_uf_time(job_dic[job]['started_time'], '%Y-%m-%d %H:%M:%S')
+                item = QTableWidgetItem(start_time)
+                self.jobs_tab_table.setItem(i, j, item)
 
-            # Fill "Command" item
-            j = j + 1
-            item = QTableWidgetItem(job_dic[job]['command'])
-            self.jobs_tab_table.setItem(i, j, item)
+                # Fill "Slot" item
+                j = j + 1
 
-        self.jobs_tab_table.setSortingEnabled(True)
+                if str(job_dic[job]['processors_requested']) != '':
+                    item = QTableWidgetItem()
+                    item.setData(Qt.DisplayRole, int(job_dic[job]['processors_requested']))
+                    self.jobs_tab_table.setItem(i, j, item)
 
-        # Size the Job column to its content (resizeColumnToContents keeps the
-        # longest jobid fully visible with no ellipsis), but a short jobid (6
-        # digits) yields a content width below the 100px set at construction
-        # and shrinks the column too far; use max(content width, 100px) as the
-        # floor
-        if not self._jobs_tab_job_column_fitted:
-            self.jobs_tab_table.resizeColumnToContents(0)
+                # Fill "IDLE" item
+                j = j + 1
+                idle_value = ''
 
-            if self.jobs_tab_table.columnWidth(0) < 100:
-                self.jobs_tab_table.setColumnWidth(0, 100)
+                if str(job_dic[job]['idle_factor']) != '':
+                    idle_value = round(float(job_dic[job]['idle_factor']), 2)
 
-            self._jobs_tab_job_column_fitted = True
+                item = QTableWidgetItem()
+                item.setData(Qt.DisplayRole, idle_value)
+                self.jobs_tab_table.setItem(i, j, item)
 
-        my_show_message.terminate()
-        my_show_message.wait(3000)
+                # Fill "Rusage" item
+                j = j + 1
+                rusage_mem_value = 0
+
+                if str(job_dic[job]['rusage_mem']) != '':
+                    item = QTableWidgetItem()
+                    rusage_mem_value = round(float(job_dic[job]['rusage_mem']) / 1024, 1)
+                    item.setData(Qt.DisplayRole, rusage_mem_value)
+                    self.jobs_tab_table.setItem(i, j, item)
+
+                # Fill "Mem" item
+                j = j + 1
+                mem_value = ''
+
+                if (job_dic[job]['status'] != 'DONE') and (job_dic[job]['status'] != 'EXIT'):
+                    if str(job_dic[job]['mem']) != '':
+                        mem_value = round(float(job_dic[job]['mem']) / 1024, 1)
+
+                item = QTableWidgetItem()
+                item.setData(Qt.DisplayRole, mem_value)
+                self.jobs_tab_table.setItem(i, j, item)
+
+                if mem_value and (((not job_dic[job]['rusage_mem']) and (mem_value > 0)) or (job_dic[job]['rusage_mem'] and (mem_value > rusage_mem_value))):
+                    item.setForeground(QBrush(QColor(STATUS_EXIT)))
+
+                # Fill "MaxMem" item
+                j = j + 1
+                max_mem_value = ''
+
+                if str(job_dic[job]['max_mem']) != '':
+                    max_mem_value = round(float(job_dic[job]['max_mem']) / 1024, 1)
+
+                item = QTableWidgetItem()
+                item.setData(Qt.DisplayRole, max_mem_value)
+                self.jobs_tab_table.setItem(i, j, item)
+
+                # Fill "Command" item
+                j = j + 1
+                item = QTableWidgetItem(job_dic[job]['command'])
+                self.jobs_tab_table.setItem(i, j, item)
+
+            self.jobs_tab_table.setSortingEnabled(True)
+
+            # Size the Job column to its content (resizeColumnToContents keeps the
+            # longest jobid fully visible with no ellipsis), but a short jobid (6
+            # digits) yields a content width below the 100px set at construction
+            # and shrinks the column too far; use max(content width, 100px) as the
+            # floor
+            if not self._jobs_tab_job_column_fitted:
+                self.jobs_tab_table.resizeColumnToContents(0)
+
+                if self.jobs_tab_table.columnWidth(0) < 100:
+                    self.jobs_tab_table.setColumnWidth(0, 100)
+
+                self._jobs_tab_job_column_fitted = True
+
+        finally:
+            my_show_message.terminate()
+            my_show_message.wait(3000)
 
     def jobs_tab_check_click(self, item=None):
         """
@@ -2068,26 +2287,22 @@ Made with ❤️  by liyanqing.1987
         If click the Host, jump to the HOSTS tab and filter by all exec hosts.
         """
         if item is not None:
+            # Column indices resolved by header name, so inserting/reordering
+            # a column cannot silently shift a click target
+            column_of = self.jobs_tab_table_title_list.index
             current_row = self.jobs_tab_table.currentRow()
-            job = self.jobs_tab_table.item(current_row, 0).text().strip()
+            job = self.jobs_tab_table.item(current_row, column_of('Job')).text().strip()
 
-            if item.column() == 0:
+            if item.column() == column_of('Job'):
                 if job != '':
                     self._ensure_inner_tab_built(self.job_tab)
                     self.job_tab_job_line.setText(job)
                     self.check_job_on_job_tab()
                     self.main_tab.setCurrentWidget(self.job_tab)
-            elif item.column() == 2:
-                job_status = self.jobs_tab_table.item(current_row, 2).text().strip()
-
-                if job_status == 'PEND':
-                    self.check_pend_reason(job=job)
-                elif job_status == 'RUN':
-                    self.check_slow_reason(job=job)
-                elif (job_status == 'DONE') or (job_status == 'EXIT'):
-                    self.check_fail_reason(job=job)
-            elif item.column() == 4:
-                started_on = self.jobs_tab_table.item(current_row, 4).text().strip()
+            elif item.column() == column_of('Status'):
+                self.analyze_job_with_ai(jobid=job)
+            elif item.column() == column_of('Host'):
+                started_on = self.jobs_tab_table.item(current_row, column_of('Host')).text().strip()
 
                 if started_on:
                     exec_host_list = common_lsf.get_exec_host_list(started_on)
@@ -2106,16 +2321,17 @@ Made with ❤️  by liyanqing.1987
         """
         item = self.jobs_tab_table.itemAt(pos)
 
-        # Resolve the Rusage (G) column index by title, so reordering columns
-        # cannot drift the index and misalign the context menu
-        rusage_column = self.jobs_tab_table_title_list.index('Rusage (G)')
+        # Resolve column indices by title, so reordering columns cannot drift
+        # the index and misalign the context menu
+        column_of = self.jobs_tab_table_title_list.index
+        rusage_column = column_of('Rusage (G)')
 
         menu = QMenu(self.jobs_tab_table)
 
         if item and (item.column() == rusage_column):
             current_row = self.jobs_tab_table.currentRow()
-            job = self.jobs_tab_table.item(current_row, 0).text().strip()
-            job_user = self.jobs_tab_table.item(current_row, 1).text().strip()
+            job = self.jobs_tab_table.item(current_row, column_of('Job')).text().strip()
+            job_user = self.jobs_tab_table.item(current_row, column_of('User')).text().strip()
 
             # Only show menu for current user's jobs
             if job_user == USER:
@@ -2249,7 +2465,7 @@ Made with ❤️  by liyanqing.1987
         Apply rusage modification using bmod command.
         """
         # Get job info using common_lsf.get_bjobs_uf_info()
-        command = f'bjobs -UF {job}'
+        command = f'bjobs -UF {shlex.quote(job)}'
         common.bprint(f'Getting job info: {command}', date_format='%Y-%m-%d %H:%M:%S')
 
         job_dic = common_lsf.get_bjobs_uf_info(command)
@@ -2266,10 +2482,14 @@ Made with ❤️  by liyanqing.1987
             return
 
         # Modify rusage[mem=...] value
-        # Use more precise regex to match rusage[mem=...]
+        # requested_resources is the raw bjobs -UF text, whose unit follows
+        # LSF_UNIT_FOR_LIMITS (KB only on openlava; MB on LSF/volclava); the
+        # dialog value is MB, so convert back or a KB cluster reserves 1024x
+        # too little.
+        new_rusage_value = convert_rusage_mb_to_lsf_unit(new_rusage_mb)
         new_requested_resource = re.sub(
             r'rusage\s*\[\s*mem\s*=\s*\d+(\.\d+)?\s*\]',
-            f'rusage[mem={new_rusage_mb}]',
+            f'rusage[mem={new_rusage_value}]',
             requested_resource
         )
 
@@ -2281,7 +2501,7 @@ Made with ❤️  by liyanqing.1987
                 return
             else:
                 # Add rusage[mem=...] to the end
-                new_requested_resource = f'{requested_resource} rusage[mem={new_rusage_mb}]'
+                new_requested_resource = f'{requested_resource} rusage[mem={new_rusage_value}]'
 
         # Apply modification with bmod
         # shlex.quote the resource string and job id so a resource string
@@ -2309,10 +2529,21 @@ Made with ❤️  by liyanqing.1987
                     rusage_gb = round(new_rusage_mb / 1024, 1)
                     item = QTableWidgetItem()
                     item.setData(Qt.DisplayRole, rusage_gb)
-                    self.jobs_tab_table.setItem(row, 8, item)
+                    rusage_column = None
+
+                    for column in range(self.jobs_tab_table.columnCount()):
+                        header_item = self.jobs_tab_table.horizontalHeaderItem(column)
+
+                        if header_item is not None and header_item.text() == 'Rusage (G)':
+                            rusage_column = column
+                            break
+
+                    if rusage_column is not None:
+                        self.jobs_tab_table.setItem(row, rusage_column, item)
+
                     break
         else:
-            error_msg = stderr.decode('utf-8').strip()
+            error_msg = common_lsf.decode_output(stderr).strip()
             common.bprint(f'Failed to modify rusage: {error_msg}', date_format='%Y-%m-%d %H:%M:%S', level='Error')
             QMessageBox.warning(self, 'Error', f'Failed to modify rusage: {error_msg}')
 
@@ -2542,7 +2773,12 @@ Made with ❤️  by liyanqing.1987
         # self.hosts_tab_table
         self.hosts_tab_table.setShowGrid(True)
         self.hosts_tab_table.setSortingEnabled(False)
-        self.hosts_tab_table_title_list = ['Host', 'Status', 'Queue', 'Group', 'MAX', 'Njobs', 'Ut (%)', 'MaxMem (G)', 'aMem (G)', 'saMem (G)', 'MaxSwp (G)', 'Swp (G)', 'Tmp (G)']
+        # r1m (lsload 1-min load) reads load against MAX slots; Pg (paging
+        # rate) flags memory pressure. Swp was dropped to keep the width:
+        # MaxSwp already gives the physical swap cap, and Swp usage was
+        # rarely watched. aMem (lsload mem) stays: it is the OS-available
+        # memory, a different metric from saMem (scheduling-available).
+        self.hosts_tab_table_title_list = ['Host', 'Status', 'Queue', 'Group', 'MAX', 'Njobs', 'R1m', 'Ut (%)', 'Pg', 'MaxMem (G)', 'aMem (G)', 'saMem (G)', 'MaxSwp (G)', 'Tmp (G)']
 
         first_build = self.hosts_tab_table.columnCount() != len(self.hosts_tab_table_title_list)
 
@@ -2552,18 +2788,19 @@ Made with ❤️  by liyanqing.1987
         self.hosts_tab_table.setHorizontalHeaderLabels(self.hosts_tab_table_title_list)
 
         if first_build:
-            self.hosts_tab_table.setColumnWidth(0, 140)     # min 74
-            self.hosts_tab_table.setColumnWidth(1, 110)     # min 88
-            self.hosts_tab_table.setColumnWidth(3, 150)     # min 85
-            self.hosts_tab_table.setColumnWidth(4, 73)      # min 73
-            self.hosts_tab_table.setColumnWidth(5, 81)      # min 81
-            self.hosts_tab_table.setColumnWidth(6, 86)      # min 86
-            self.hosts_tab_table.setColumnWidth(7, 132)     # min 132
-            self.hosts_tab_table.setColumnWidth(8, 111)     # min 111
-            self.hosts_tab_table.setColumnWidth(9, 119)     # min 119
-            self.hosts_tab_table.setColumnWidth(10, 128)    # min 128
-            self.hosts_tab_table.setColumnWidth(11, 98)     # min 98
-            self.hosts_tab_table.setColumnWidth(12, 99)     # min 99
+            self.hosts_tab_table.setColumnWidth(0, 140)     # min 74   Host
+            self.hosts_tab_table.setColumnWidth(1, 110)     # min 88   Status
+            self.hosts_tab_table.setColumnWidth(3, 150)     # min 85   Group
+            self.hosts_tab_table.setColumnWidth(4, 73)      # min 73   MAX
+            self.hosts_tab_table.setColumnWidth(5, 81)      # min 81   Njobs
+            self.hosts_tab_table.setColumnWidth(6, 73)      # min 73   R1m
+            self.hosts_tab_table.setColumnWidth(7, 86)      # min 86   Ut (%)
+            self.hosts_tab_table.setColumnWidth(8, 73)      # min 73   Pg
+            self.hosts_tab_table.setColumnWidth(9, 132)     # min 132  MaxMem (G)
+            self.hosts_tab_table.setColumnWidth(10, 111)    # min 111  aMem (G)
+            self.hosts_tab_table.setColumnWidth(11, 119)    # min 119  saMem (G)
+            self.hosts_tab_table.setColumnWidth(12, 128)    # min 128  MaxSwp (G)
+            self.hosts_tab_table.setColumnWidth(13, 99)     # min 99   Tmp (G)
             common_pyqt5.auto_size_table_columns(self.hosts_tab_table, flex_cols=[2])
 
         # Fill self.hosts_tab_table items
@@ -2598,24 +2835,34 @@ Made with ❤️  by liyanqing.1987
                 fatal_error = True
 
             if fatal_error:
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
             # Fill "Status" item
             j = j + 1
-            index = bhosts_index_dic[host]
-            status = self.bhosts_dic['STATUS'][index]
+            index = bhosts_index_dic.get(host)
+
+            if index is not None and index < len(self.bhosts_dic.get('STATUS', [])):
+                status = self.bhosts_dic['STATUS'][index]
+            else:
+                # Host disappeared from bhosts between the filter snapshot and
+                # this refresh (e.g. host taken offline). Mark it unavail so
+                # the row still renders instead of KeyError-crashing the tab.
+                status = 'unavail'
+
             item = QTableWidgetItem(status)
 
             if str(status) == 'ok':
                 item.setForeground(QBrush(QColor(STATUS_RUN)))
             else:
-                if (str(status) == 'unavail') or (str(status) == 'unreach') or (str(status) == 'closed_LIM'):
+                # No status means the row is broken, not merely overloaded —
+                # treat it like a fatal state so it never hides as amber
+                if str(status) in ('', '-', 'unavail', 'unreach', 'closed_LIM'):
                     fatal_error = True
                     item.setForeground(QBrush(QColor(STATUS_EXIT)))
                 else:
-                    item.setForeground(QBrush(Qt.magenta))
+                    item.setForeground(QBrush(QColor(theme.STATUS_WARN)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
@@ -2629,7 +2876,7 @@ Made with ❤️  by liyanqing.1987
             item = QTableWidgetItem(queues)
 
             if fatal_error:
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
@@ -2643,14 +2890,14 @@ Made with ❤️  by liyanqing.1987
             item = QTableWidgetItem(groups)
 
             if fatal_error:
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
             # Fill "MAX" item
             j = j + 1
-            index = bhosts_index_dic[host]
-            max = self.bhosts_dic['MAX'][index]
+            index = bhosts_index_dic.get(host)
+            max = self.bhosts_dic['MAX'][index] if (index is not None and index < len(self.bhosts_dic.get('MAX', []))) else '0'
 
             if not re.match(r'^[0-9]+$', max):
                 common.bprint(f'Host({host}) MAX info "{max}": invalid value, reset it to "0".', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
@@ -2660,14 +2907,14 @@ Made with ❤️  by liyanqing.1987
             item.setData(Qt.DisplayRole, int(max))
 
             if fatal_error:
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
             # Fill "Njobs" item
             j = j + 1
-            index = bhosts_index_dic[host]
-            njobs = self.bhosts_dic['NJOBS'][index]
+            index = bhosts_index_dic.get(host)
+            njobs = self.bhosts_dic['NJOBS'][index] if (index is not None and index < len(self.bhosts_dic.get('NJOBS', []))) else '0'
 
             if not re.match(r'^[0-9]+$', njobs):
                 common.bprint(f'Host({host}) NJOBS info "{njobs}": invalid value, reset it to "0".', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
@@ -2678,7 +2925,50 @@ Made with ❤️  by liyanqing.1987
             item.setFont(QFont('song', 9, QFont.Bold))
 
             if fatal_error:
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
+
+            self.hosts_tab_table.setItem(i, j, item)
+
+            # Fill "r1m" item (lsload 1-min load): read against the host's core
+            # count, so the saturation threshold scales per host instead of
+            # being a fixed number (see the numerator note below)
+            j = j + 1
+            r1m = '0'
+
+            if host in lsload_index_dic:
+                r1m = self.lsload_dic.get('r1m', [''] * len(self.lsload_dic['HOST_NAME']))[lsload_index_dic[host]]
+
+            if not re.match(r'^[0-9]+(\.[0-9]+)?$', str(r1m)):
+                r1m = 0
+
+            item = QTableWidgetItem()
+            item.setData(Qt.DisplayRole, float(r1m))
+
+            # r1m is a run-queue length, so the natural reference is the host's
+            # core count (lshosts ncpus), NOT the bhosts slot MAX: slots can
+            # exceed cores (n019-030-236: 162 slots / 90 cores, r1m=141) and
+            # would under-report a clearly saturated host
+            host_ncpus_value = 0
+            lshosts_ncpus_values = self.lshosts_dic.get('ncpus', [])
+
+            if host in lshosts_index_dic:
+                ncpus_text = str(lshosts_ncpus_values[lshosts_index_dic[host]]) if lshosts_index_dic[host] < len(lshosts_ncpus_values) else '0'
+
+                if re.match(r'^\d+$', ncpus_text):
+                    host_ncpus_value = int(ncpus_text)
+
+            # Two tiers like Pg: >=70% cores is approaching saturation (amber),
+            # >=90% is saturated (red). Without the amber tier a host queues
+            # up for a long time before anything shows.
+            if host_ncpus_value:
+                r1m_ratio = float(r1m) / host_ncpus_value
+            else:
+                r1m_ratio = 0
+
+            if fatal_error or (r1m_ratio >= 0.9):
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
+            elif r1m_ratio >= 0.7:
+                item.setForeground(QBrush(QColor(STATUS_WARN)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
@@ -2700,8 +2990,36 @@ Made with ❤️  by liyanqing.1987
             item = QTableWidgetItem()
             item.setData(Qt.DisplayRole, float(ut))
 
-            if fatal_error or (float(ut) > 90):
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+            # Three-tier like r1m: <70% normal, 70-90% approaching saturation
+            # (amber), >=90% saturated (red)
+            if fatal_error or (float(ut) >= 90):
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
+            elif float(ut) >= 70:
+                item.setForeground(QBrush(QColor(STATUS_WARN)))
+
+            self.hosts_tab_table.setItem(i, j, item)
+
+            # Fill "Pg" item (lsload paging rate): any sustained paging means
+            # memory pressure, so >0 gets the warning colour and heavy paging
+            # the error colour
+            j = j + 1
+            pg = '0'
+
+            if host in lsload_index_dic:
+                pg = self.lsload_dic.get('pg', [''] * len(self.lsload_dic['HOST_NAME']))[lsload_index_dic[host]]
+
+            if not re.match(r'^[0-9]+(\.[0-9]+)?$', str(pg)):
+                pg = 0
+
+            item = QTableWidgetItem()
+            item.setData(Qt.DisplayRole, float(pg))
+
+            if fatal_error or (float(pg) >= 10):
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
+            elif float(pg) > 0:
+                # Amber (STATUS_WARN): paging is a memory-pressure warning; the
+                # old STATUS_PEND colour is the brand blue, which reads as info
+                item.setForeground(QBrush(QColor(STATUS_WARN)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
@@ -2717,25 +3035,25 @@ Made with ❤️  by liyanqing.1987
             item.setData(Qt.DisplayRole, maxmem)
 
             if fatal_error or (maxmem == 0):
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
-            # Fill "aMem" item with unit "GB" "aMem" means avaliable mem, it is
-            # from "lsload -l" command, same with "free -g" result
+            # Fill "aMem" item with unit "GB": OS-available memory from
+            # "lsload" (same as "free -g"), a different metric from saMem
+            # (scheduling-available: physical mem minus rusage_mem)
             j = j + 1
+            amem = '0'
 
             if host in lsload_index_dic:
-                mem = self.lsload_dic['mem'][lsload_index_dic[host]]
-                mem = int(self.mem_unit_switch(mem))
-            else:
-                mem = 0
+                amem = self.lsload_dic.get('mem', [''] * len(self.lsload_dic['HOST_NAME']))[lsload_index_dic[host]]
 
+            amem = int(self.mem_unit_switch(amem))
             item = QTableWidgetItem()
-            item.setData(Qt.DisplayRole, mem)
+            item.setData(Qt.DisplayRole, amem)
 
-            if fatal_error or (maxmem and (float(mem) / float(maxmem) < 0.1)):
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+            if fatal_error or (maxmem and (float(amem) / float(maxmem) < 0.1)):
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
@@ -2753,7 +3071,7 @@ Made with ❤️  by liyanqing.1987
             item.setData(Qt.DisplayRole, mem)
 
             if fatal_error or (maxmem and (float(mem) / float(maxmem) < 0.1)):
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
@@ -2769,25 +3087,7 @@ Made with ❤️  by liyanqing.1987
             item.setData(Qt.DisplayRole, maxswp)
 
             if fatal_error:
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
-
-            self.hosts_tab_table.setItem(i, j, item)
-
-            # Fill "Swp" item with unit "GB"
-            j = j + 1
-            swp = '0'
-
-            if (host in self.bhosts_load_dic) and ('Total' in self.bhosts_load_dic[host]) and ('swp' in self.bhosts_load_dic[host]['Total']) and (self.bhosts_load_dic[host]['Total']['swp'] != '-'):
-                swp = self.bhosts_load_dic[host]['Total']['swp']
-            elif host in lsload_index_dic:
-                swp = self.lsload_dic['swp'][lsload_index_dic[host]]
-
-            swp = int(self.mem_unit_switch(swp))
-            item = QTableWidgetItem()
-            item.setData(Qt.DisplayRole, swp)
-
-            if fatal_error:
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
@@ -2805,7 +3105,7 @@ Made with ❤️  by liyanqing.1987
             item.setData(Qt.DisplayRole, tmp)
 
             if fatal_error or (int(float(tmp)) == 0):
-                item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
             self.hosts_tab_table.setItem(i, j, item)
 
@@ -2814,10 +3114,54 @@ Made with ❤️  by liyanqing.1987
                     cell = self.hosts_tab_table.item(i, self.hosts_tab_table_title_list.index(col_name))
 
                     if cell is not None:
-                        cell.setForeground(QBrush(QColor(theme.STATUS_WARN)))
+                        # Red means something is wrong with this value (fatal
+                        # row, ut>90, no tmp, mem<10%); amber only means the
+                        # value came from lsload. Never let the weaker signal
+                        # repaint a cell that already carries the stronger one.
+                        painted = cell.data(Qt.ForegroundRole)
+
+                        if painted is None or painted.color().name().lower() != STATUS_EXIT.lower():
+                            cell.setForeground(QBrush(QColor(theme.STATUS_WARN)))
+
                         cell.setToolTip(FALLBACK_COLUMN_TIP)
 
         self.hosts_tab_table.setSortingEnabled(True)
+
+    def queue_resource_sum(self, queue, lshosts_index_dic):
+        """(ncpus, maxmem_gb) summed over a queue's member hosts (lshosts).
+
+        Same aggregation basis as the SLOTS column: member hosts of the queue
+        (queue_host mapping), with 'ALL' meaning every host lshosts reports.
+        Hosts missing from lshosts or with unparsable values contribute 0.
+        When lshosts returned nothing at all the totals are unknown, not zero,
+        so ('N/A', 'N/A') is returned and the caller shows N/A.
+        """
+        if not lshosts_index_dic:
+            return ('N/A', 'N/A')
+
+        if queue == 'ALL':
+            member_hosts = lshosts_index_dic.keys()
+        else:
+            member_hosts = self.queue_host_dic.get(queue, [])
+
+        ncpus = 0
+        maxmem_gb = 0.0
+
+        for host in member_hosts:
+            if host not in lshosts_index_dic:
+                continue
+
+            k = lshosts_index_dic[host]
+            ncpus_values = self.lshosts_dic.get('ncpus', [])
+            maxmem_values = self.lshosts_dic.get('maxmem', [])
+
+            if k < len(ncpus_values) and re.match(r'^\d+$', str(ncpus_values[k])):
+                ncpus += int(ncpus_values[k])
+
+            if k < len(maxmem_values):
+                maxmem_gb += self.mem_unit_switch(maxmem_values[k])
+
+        return (ncpus, round(maxmem_gb, 1))
 
     def mem_unit_switch(self, mem_string):
         """
@@ -2891,18 +3235,19 @@ Made with ❤️  by liyanqing.1987
 
                 if return_code == 0:
                     common.bprint(f'{behavior} {host_name} successfully!', date_format='%Y-%m-%d %H:%M:%S')
-                    my_show_message = ShowMessage('Info', f'{behavior} {host_name} successfully!', persistent=True)
+                    my_show_message = ShowMessage('Info', f'{behavior} {host_name} successfully!', persistent=True,
+                                                  kind='result', icon='ok')
                     my_show_message.start()
-                    # Refresh the hosts table while the success prompt stays
-                    # up; the persistent prompt is closed by a timer afterward
-                    # so the UI never blocks (the old time.sleep(5) froze the
-                    # window)
-                    self.gen_hosts_tab_table()
+                    # Register the close timer before the refresh: if
+                    # gen_hosts_tab_table() raises, the persistent prompt
+                    # still gets terminated instead of becoming an orphan.
                     QTimer.singleShot(2500, my_show_message.terminate)
+                    self.gen_hosts_tab_table()
                 else:
                     common.bprint(f'Failed on {behavior}ing host "{host_name}".', date_format='%Y-%m-%d %H:%M:%S')
-                    common.bprint(str(stderr, 'utf-8').strip(), date_format='%Y-%m-%d %H:%M:%S')
-                    my_show_message = ShowMessage(f'{behavior} {host_name} fail', str(str(stderr, 'utf-8')).strip(), persistent=True)
+                    common.bprint(common_lsf.decode_output(stderr).strip(), date_format='%Y-%m-%d %H:%M:%S')
+                    my_show_message = ShowMessage(f'{behavior} {host_name} fail', common_lsf.decode_output(stderr).strip(), persistent=True,
+                                                  kind='result', icon='fail')
                     my_show_message.start()
                     # Persistent prompts never auto-close on their own —
                     # schedule the terminate so a failure prompt can't become
@@ -3000,9 +3345,7 @@ Made with ❤️  by liyanqing.1987
                     continue_mark = True
 
                     for specified_maxmem in specified_maxmem_list:
-                        specified_maxmem = re.sub(r'G', '', specified_maxmem)
-
-                        if specified_maxmem == str(maxmem):
+                        if maxmem_filter_match(specified_maxmem, maxmem):
                             continue_mark = False
                             break
 
@@ -3024,24 +3367,36 @@ Made with ❤️  by liyanqing.1987
         If click the non-zero Njobs number, jump to the JOBS tab and show the host related jobs information.
         """
         if item is not None:
+            # Column indices resolved by header name, so inserting/reordering
+            # a column cannot silently shift a click target (the r1m/Pg
+            # insertion already broke the old hard-coded 0/5 here once)
+            column_of = self.hosts_tab_table_title_list.index
             current_row = self.hosts_tab_table.currentRow()
-            host = self.hosts_tab_table.item(current_row, 0).text().strip()
-            njobs_num = self.hosts_tab_table.item(current_row, 5).text().strip()
+            host = self.hosts_tab_table.item(current_row, column_of('Host')).text().strip()
+            njobs_num = self.hosts_tab_table.item(current_row, column_of('Njobs')).text().strip()
 
-            if item.column() == 0:
+            if item.column() == column_of('Host'):
                 self._ensure_inner_tab_built(self.load_tab)
                 self.load_tab_host_line.setText(host)
                 self.update_load_tab_load_info()
                 self.main_tab.setCurrentWidget(self.load_tab)
-            elif item.column() == 5:
+            elif item.column() == column_of('Njobs'):
                 if int(njobs_num) > 0:
-                    self._ensure_inner_tab_built(self.jobs_tab)
-                    self.set_jobs_tab_status_combo()
-                    self.set_jobs_tab_queue_combo()
-                    self.set_jobs_tab_host_line(host_list=[host, ])
-                    self.jobs_tab_user_line.setText('')
-                    self.gen_jobs_tab_table()
-                    self.main_tab.setCurrentWidget(self.jobs_tab)
+                    self.prepare_jobs_drilldown(host_list=[host, ])
+
+    def prepare_jobs_drilldown(self, status_list=None, queue_list=None, host_list=None):
+        """Reset every JOBS filter before applying a drill-down selection.
+
+        A stale Group selection would intersect the drill-down results away.
+        """
+        self._ensure_inner_tab_built(self.jobs_tab)
+        self.set_jobs_tab_status_combo(checked_status_list=status_list)
+        self.set_jobs_tab_queue_combo(checked_queue_list=queue_list)
+        self.set_jobs_tab_group_combo()
+        self.set_jobs_tab_host_line(host_list=host_list)
+        self.jobs_tab_user_line.setText('')
+        self.gen_jobs_tab_table()
+        self.main_tab.setCurrentWidget(self.jobs_tab)
 
     def set_hosts_tab_status_combo(self, checked_status_list=None):
         """
@@ -3232,12 +3587,9 @@ Made with ❤️  by liyanqing.1987
         self.gen_load_tab_frame1()
         self.gen_load_tab_frame2()
 
-        # Empty-state hint: the LOAD tab needs a host + "Check" before drawing
-        # Shown over the ut canvas frame (the tab's graphics area) so the
-        # filter row stays interactive; hidden once a load is triggered
-        self.load_tab_hint_label = self._make_empty_hint(
-            load_tab_grid, 1, 0, 1, 1, 'Enter a host and click "Check" to load ut/mem load charts.'
-        )
+        # The four placeholder axes already say "no host selected", so the
+        # prompt lives in the Host field instead of covering a chart.
+        self.load_tab_host_line.setPlaceholderText('Enter a host and click "Check"')
 
     def gen_load_tab_frame0(self):
         # self.load_tab_frame0
@@ -3303,35 +3655,64 @@ Made with ❤️  by liyanqing.1987
 
         self.load_tab_frame0.setLayout(load_tab_frame0_grid)
 
-    def gen_load_tab_frame1(self):
-        # self.load_tab_frame1
-        self.load_tab_ut_canvas = common_pyqt5.FigureCanvasQTAgg()
-        self.load_tab_ut_toolbar = common_pyqt5.NavigationToolbar2QT(self.load_tab_ut_canvas, self)
+    def _make_load_canvas(self):
+        """One LOAD chart canvas (+ its toolbar), themed for the current mode."""
+        canvas = common_pyqt5.FigureCanvasQTAgg()
+        toolbar = common_pyqt5.NavigationToolbar2QT(canvas, self)
 
         if self.dark_mode:
-            fig = self.load_tab_ut_canvas.figure
-            fig.set_facecolor(theme.CHART_COLORS[True]['figure_face'])
+            canvas.figure.set_facecolor(theme.CHART_COLORS[True]['figure_face'])
 
-        # self.load_tab_frame1 - Grid
+        return (canvas, toolbar)
+
+    def gen_load_tab_frame1(self):
+        # self.load_tab_frame1: ut and r1m side by side (two independent charts)
+        (self.load_tab_ut_canvas, self.load_tab_ut_toolbar) = self._make_load_canvas()
+        (self.load_tab_r1m_canvas, self.load_tab_r1m_toolbar) = self._make_load_canvas()
+
         load_tab_frame1_grid = QGridLayout()
         load_tab_frame1_grid.addWidget(self.load_tab_ut_toolbar, 0, 0)
+        load_tab_frame1_grid.addWidget(self.load_tab_r1m_toolbar, 0, 1)
         load_tab_frame1_grid.addWidget(self.load_tab_ut_canvas, 1, 0)
+        load_tab_frame1_grid.addWidget(self.load_tab_r1m_canvas, 1, 1)
+        load_tab_frame1_grid.setColumnStretch(0, 1)
+        load_tab_frame1_grid.setColumnStretch(1, 1)
         self.load_tab_frame1.setLayout(load_tab_frame1_grid)
 
+        # Titled empty charts so all four slots are visible before a load;
+        # update_load_tab_frame1/2 clear() them away once data arrives
+        self._draw_load_placeholder(self.load_tab_ut_canvas, 'ut', 'Cpu Utilization (%)')
+        self._draw_load_placeholder(self.load_tab_r1m_canvas, 'r1m', '1-min Load')
+
     def gen_load_tab_frame2(self):
-        # self.load_tab_frame2
-        self.load_tab_mem_canvas = common_pyqt5.FigureCanvasQTAgg()
-        self.load_tab_mem_toolbar = common_pyqt5.NavigationToolbar2QT(self.load_tab_mem_canvas, self)
+        # self.load_tab_frame2: mem and pg side by side (two independent charts)
+        (self.load_tab_mem_canvas, self.load_tab_mem_toolbar) = self._make_load_canvas()
+        (self.load_tab_pg_canvas, self.load_tab_pg_toolbar) = self._make_load_canvas()
 
-        if self.dark_mode:
-            fig = self.load_tab_mem_canvas.figure
-            fig.set_facecolor(theme.CHART_COLORS[True]['figure_face'])
-
-        # self.load_tab_frame2 - Grid
         load_tab_frame2_grid = QGridLayout()
         load_tab_frame2_grid.addWidget(self.load_tab_mem_toolbar, 0, 0)
+        load_tab_frame2_grid.addWidget(self.load_tab_pg_toolbar, 0, 1)
         load_tab_frame2_grid.addWidget(self.load_tab_mem_canvas, 1, 0)
+        load_tab_frame2_grid.addWidget(self.load_tab_pg_canvas, 1, 1)
+        load_tab_frame2_grid.setColumnStretch(0, 1)
+        load_tab_frame2_grid.setColumnStretch(1, 1)
         self.load_tab_frame2.setLayout(load_tab_frame2_grid)
+
+        self._draw_load_placeholder(self.load_tab_mem_canvas, 'available mem', 'Available Mem (G)')
+        self._draw_load_placeholder(self.load_tab_pg_canvas, 'pg', 'Paging Rate')
+
+    def _draw_load_placeholder(self, canvas, title, ylabel, hint='no host selected'):
+        """Draw an axis-only chart so a LOAD canvas reads as a chart slot,
+        not as a blank white block, before any host is loaded."""
+        canvas.figure.clear()
+        axes = canvas.figure.add_subplot(111)
+        axes.set_ylim(bottom=0)
+        axes.tick_params(axis='x', rotation=15)
+        common_pyqt5.style_axes(axes, dark_mode=self.dark_mode,
+                                 title=title + ' (' + hint + ')',
+                                 xlabel='Sample Time',
+                                 ylabel=ylabel)
+        canvas.draw()
 
     def update_load_tab_load_info(self):
         """
@@ -3344,26 +3725,27 @@ Made with ❤️  by liyanqing.1987
             self.gui_warning(warning_message)
             return
 
-        # Hide the empty-state hint once a real load is triggered
-        self.hide_empty_hint(getattr(self, 'load_tab_hint_label', None))
-
-        self.update_load_tab_frame1(specified_host, [], [])
-        self.update_load_tab_frame2(specified_host, [], [])
+        self.update_load_tab_frame1(specified_host, [], [], [])
+        self.update_load_tab_frame2(specified_host, [], [], [])
 
         common.bprint('Loading ut/mem load information ...', date_format='%Y-%m-%d %H:%M:%S')
 
         my_show_message = ShowMessage('Info', 'Loading ut/mem load information ...', persistent=True)
         my_show_message.start()
 
-        (sample_time_list, ut_list, mem_list) = self.get_load_info(specified_host)
+        try:
 
-        if sample_time_list:
-            self.update_load_tab_frame1(specified_host, sample_time_list, ut_list)
-            self.update_load_tab_frame2(specified_host, sample_time_list, mem_list)
+            (sample_time_list, ut_list, mem_list, r1m_list, pg_list) = self.get_load_info(specified_host)
 
-        time.sleep(0.01)
-        my_show_message.terminate()
-        my_show_message.wait(3000)
+            if sample_time_list:
+                self.update_load_tab_frame1(specified_host, sample_time_list, ut_list, r1m_list)
+                self.update_load_tab_frame2(specified_host, sample_time_list, mem_list, pg_list)
+
+            time.sleep(0.01)
+
+        finally:
+            my_show_message.terminate()
+            my_show_message.wait(3000)
 
     def get_load_info(self, specified_host):
         """
@@ -3373,7 +3755,7 @@ Made with ❤️  by liyanqing.1987
         ut_list = []
         mem_list = []
 
-        load_db_file = str(self.cluster_db_path) + '/load.db'
+        load_db_file = str(self.cluster_db_path) + '/host_load.db'
 
         if not os.path.exists(load_db_file):
             common.bprint(f'Load database "{load_db_file}" is missing.', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
@@ -3416,61 +3798,191 @@ Made with ❤️  by liyanqing.1987
 
                     load_db_conn.close()
 
-        return sample_time_list, ut_list, mem_list
+        # r1m/pg live in host_load.db's newer columns; older rows store NULL.
+        # get_sql_table_data rejects a key the table does not have at all, so
+        # a missing column degrades to an empty list and the curves keep
+        # drawing without the overlay
+        (r1m_list, pg_list) = self.get_load_extra_list(specified_host, sample_time_list)
 
-    def update_load_tab_frame1(self, specified_host, sample_time_list, ut_list):
+        return sample_time_list, ut_list, mem_list, r1m_list, pg_list
+
+    def get_load_extra_list(self, specified_host, sample_time_list):
         """
-        Draw Ut curve for specified host on self.load_tab_frame1.
+        Get r1m/pg lists aligned with sample_time_list from host_load.db.
+
+        Rows written before the r1m/pg columns existed store NULL; those map
+        to 0 so the overlay keeps a value at every sample point. A table
+        without the columns at all returns two empty lists and the caller
+        skips the overlay.
         """
-        fig = self.load_tab_ut_canvas.figure
-        fig.clear()
-        self.load_tab_ut_canvas.draw()
+        r1m_list = []
+        pg_list = []
+
+        if not sample_time_list:
+            return ([], [])
+
+        load_db_file = str(self.cluster_db_path) + '/host_load.db'
+
+        if not os.path.exists(load_db_file):
+            return ([], [])
+
+        (result, load_db_conn) = common_sqlite3.connect_db_file(load_db_file)
+
+        if result != 'passed':
+            return ([], [])
+
+        try:
+            table_name = 'load_' + str(specified_host)
+            begin_date = self.load_tab_begin_date_edit.date().toString(Qt.ISODate)
+            begin_second = time.mktime(time.strptime(str(begin_date) + ' 00:00:00', '%Y-%m-%d %H:%M:%S'))
+            end_date = self.load_tab_end_date_edit.date().toString(Qt.ISODate)
+            end_second = time.mktime(time.strptime(str(end_date) + ' 23:59:59', '%Y-%m-%d %H:%M:%S'))
+            select_condition = "WHERE sample_second BETWEEN '" + str(begin_second) + "' AND '" + str(end_second) + "'"
+            data_dic = common_sqlite3.get_sql_table_data(load_db_file, load_db_conn, table_name, ['sample_time', 'r1m', 'pg'], select_condition)
+
+            if not data_dic or ('r1m' not in data_dic):
+                return ([], [])
+
+            for (i, sample_time) in enumerate(data_dic['sample_time']):
+                r1m = data_dic['r1m'][i] if data_dic.get('r1m') and i < len(data_dic['r1m']) else None
+                pg = data_dic['pg'][i] if data_dic.get('pg') and i < len(data_dic['pg']) else None
+
+                r1m = float(r1m) if r1m not in (None, '') and re.match(r'^[0-9]+(\.[0-9]+)?$', str(r1m)) else 0
+                pg = float(pg) if pg not in (None, '') and re.match(r'^[0-9]+(\.[0-9]+)?$', str(pg)) else 0
+
+                r1m_list.append(r1m)
+                pg_list.append(pg)
+        finally:
+            load_db_conn.close()
+
+        # A sampler row written between the two queries can make the extra
+        # lists one longer than sample_time_list; the caller plots them on the
+        # same x axis, so a length mismatch is a hard ValueError. Truncate to
+        # the common prefix AND pad the short side with 0 — the cleanup task
+        # can delete rows between the two queries too, leaving the extra
+        # lists shorter than sample_time_list (F21057).
+        aligned = len(sample_time_list)
+        r1m_list = r1m_list[:aligned] + [0] * (aligned - len(r1m_list))
+        pg_list = pg_list[:aligned] + [0] * (aligned - len(pg_list))
+        return (r1m_list, pg_list)
+
+    def update_load_tab_frame1(self, specified_host, sample_time_list, ut_list, r1m_list=None):
+        """
+        Draw the ut and r1m curves for specified host on self.load_tab_frame1.
+        Each gets its own chart (two side-by-side axes, one line apiece).
+        """
+        for canvas in (self.load_tab_ut_canvas, self.load_tab_r1m_canvas):
+            canvas.figure.clear()
+            canvas.draw()
 
         if sample_time_list and ut_list:
-            self.draw_load_tab_ut_curve(fig, specified_host, sample_time_list, ut_list)
+            self.draw_load_tab_ut_curve(self.load_tab_ut_canvas.figure, specified_host, sample_time_list, ut_list)
+            self.load_tab_ut_canvas.draw()
+        else:
+            self._draw_load_placeholder(self.load_tab_ut_canvas, 'ut', 'Cpu Utilization (%)', hint='no data')
+
+        if sample_time_list and r1m_list:
+            self.draw_load_tab_r1m_curve(self.load_tab_r1m_canvas.figure, specified_host, sample_time_list, r1m_list)
+            self.load_tab_r1m_canvas.draw()
+        else:
+            self._draw_load_placeholder(self.load_tab_r1m_canvas, 'r1m', '1-min Load', hint='no data')
 
     def draw_load_tab_ut_curve(self, fig, specified_host, sample_time_list, ut_list):
         """
-        Draw ut curve for specified host.
+        Draw the ut (cpu utilization) curve for specified host on its own chart.
         """
         axes = fig.add_subplot(111)
 
-        axes.plot(sample_time_list, ut_list, color=theme.CHART_UT_COLOR, linewidth=theme.CHART_LINEWIDTH, label='CPU')
+        axes.plot(sample_time_list, ut_list, color=theme.CHART_UT_COLOR, linewidth=theme.CHART_LINEWIDTH, label='ut')
         axes.fill_between(sample_time_list, ut_list, color=theme.CHART_UT_COLOR, alpha=0.15)
         axes.legend(loc='upper right', frameon=False)
         axes.tick_params(axis='x', rotation=15)
+
         common_pyqt5.style_axes(axes, dark_mode=self.dark_mode,
-                                 title='ut curve for host "' + str(specified_host) + '"',
+                                 title='ut',
                                  xlabel='Sample Time',
                                  ylabel='Cpu Utilization (%)')
-        self.load_tab_ut_canvas.draw()
 
-    def update_load_tab_frame2(self, specified_host, sample_time_list, mem_list):
+    def draw_load_tab_r1m_curve(self, fig, specified_host, sample_time_list, r1m_list):
         """
-        Draw mem curve for specified host on self.load_tab_frame2.
-        """
-        fig = self.load_tab_mem_canvas.figure
-        fig.clear()
-        self.load_tab_mem_canvas.draw()
+        Draw the r1m (1-min load) curve for specified host on its own chart.
 
-        if sample_time_list and mem_list:
-            self.draw_load_tab_mem_curve(fig, specified_host, sample_time_list, mem_list)
-
-    def draw_load_tab_mem_curve(self, fig, specified_host, sample_time_list, mem_list):
-        """
-        Draw mem curve for specified host.
+        Kept separate from ut so a saturated load is not compressed by the
+        0-100% ut scale; side by side, high ut + low r1m still reads as
+        IO-bound.
         """
         axes = fig.add_subplot(111)
 
-        axes.plot(sample_time_list, mem_list, color=theme.CHART_MEM_COLOR, linewidth=theme.CHART_LINEWIDTH, label='MEM')
+        axes.plot(sample_time_list, r1m_list, color=theme.STATUS_EXIT, linewidth=theme.CHART_LINEWIDTH, label='r1m')
+        axes.fill_between(sample_time_list, r1m_list, color=theme.STATUS_EXIT, alpha=0.15)
+        axes.legend(loc='upper right', frameon=False)
+        axes.tick_params(axis='x', rotation=15)
+
+        common_pyqt5.style_axes(axes, dark_mode=self.dark_mode,
+                                 title='r1m',
+                                 xlabel='Sample Time',
+                                 ylabel='1-min Load')
+
+    def update_load_tab_frame2(self, specified_host, sample_time_list, mem_list, pg_list=None):
+        """
+        Draw the mem and pg curves for specified host on self.load_tab_frame2.
+        Each gets its own chart (two side-by-side axes, one line apiece).
+        """
+        for canvas in (self.load_tab_mem_canvas, self.load_tab_pg_canvas):
+            canvas.figure.clear()
+            canvas.draw()
+
+        if sample_time_list and mem_list:
+            self.draw_load_tab_mem_curve(self.load_tab_mem_canvas.figure, specified_host, sample_time_list, mem_list)
+            self.load_tab_mem_canvas.draw()
+        else:
+            self._draw_load_placeholder(self.load_tab_mem_canvas, 'available mem', 'Available Mem (G)', hint='no data')
+
+        if sample_time_list and pg_list:
+            self.draw_load_tab_pg_curve(self.load_tab_pg_canvas.figure, specified_host, sample_time_list, pg_list)
+            self.load_tab_pg_canvas.draw()
+        else:
+            self._draw_load_placeholder(self.load_tab_pg_canvas, 'pg', 'Paging Rate', hint='no data')
+
+    def draw_load_tab_mem_curve(self, fig, specified_host, sample_time_list, mem_list):
+        """
+        Draw the available-mem curve for specified host on its own chart.
+        """
+        axes = fig.add_subplot(111)
+
+        axes.plot(sample_time_list, mem_list, color=theme.CHART_MEM_COLOR, linewidth=theme.CHART_LINEWIDTH, label='mem')
         axes.fill_between(sample_time_list, mem_list, color=theme.CHART_MEM_COLOR, alpha=0.15)
         axes.legend(loc='upper right', frameon=False)
         axes.tick_params(axis='x', rotation=15)
+
         common_pyqt5.style_axes(axes, dark_mode=self.dark_mode,
-                                 title='available mem curve for host "' + str(specified_host) + '"',
+                                 title='available mem',
                                  xlabel='Sample Time',
                                  ylabel='Available Mem (G)')
-        self.load_tab_mem_canvas.draw()
+
+    def draw_load_tab_pg_curve(self, fig, specified_host, sample_time_list, pg_list):
+        """
+        Draw the paging-rate curve for specified host on its own chart.
+
+        pg sits on a completely different scale from available mem, so it is
+        plotted alone; mem dropping while pg rises is still the
+        memory-pressure signature when the two charts are read side by side.
+        """
+        axes = fig.add_subplot(111)
+
+        axes.plot(sample_time_list, pg_list, color=theme.CHART_PEND_COLOR, linewidth=theme.CHART_LINEWIDTH, label='pg')
+        axes.fill_between(sample_time_list, pg_list, color=theme.CHART_PEND_COLOR, alpha=0.15)
+        # pg is never negative, but the default 5% y margins put the flat zero
+        # line mid-chart and give the axis a meaningless negative half (looked
+        # like the line sagging below the x axis). Anchor the floor at 0.
+        axes.set_ylim(bottom=0)
+        axes.legend(loc='upper right', frameon=False)
+        axes.tick_params(axis='x', rotation=15)
+
+        common_pyqt5.style_axes(axes, dark_mode=self.dark_mode,
+                                 title='pg',
+                                 xlabel='Sample Time',
+                                 ylabel='Paging Rate')
 # ============================================================================
 # For load TAB (end)
 # ============================================================================
@@ -3695,93 +4207,97 @@ Made with ❤️  by liyanqing.1987
         user_dic = self.get_user_info()
         my_show_message = ShowMessage('Info', 'Rendering users table ...', persistent=True)
         my_show_message.start()
-        self.users_tab_table.setRowCount(0)
-        self.users_tab_table.setRowCount(len(user_dic.keys()))
 
-        i = -1
+        try:
+            self.users_tab_table.setRowCount(0)
+            self.users_tab_table.setRowCount(len(user_dic.keys()))
 
-        for user in user_dic.keys():
-            i += 1
+            i = -1
 
-            # Fill "User" item
-            j = 0
-            item = QTableWidgetItem(user)
-            self.users_tab_table.setItem(i, j, item)
+            for user in user_dic.keys():
+                i += 1
 
-            # Fill "Job_Num" item
-            j = j + 1
-            item = QTableWidgetItem()
-            item.setData(Qt.DisplayRole, int(user_dic[user]['job_num']))
-            self.users_tab_table.setItem(i, j, item)
+                # Fill "User" item
+                j = 0
+                item = QTableWidgetItem(user)
+                self.users_tab_table.setItem(i, j, item)
 
-            # Fill "Pass_Rate" item
-            j = j + 1
-            pass_rate = 0
+                # Fill "Job_Num" item
+                j = j + 1
+                item = QTableWidgetItem()
+                item.setData(Qt.DisplayRole, int(user_dic[user]['job_num']))
+                self.users_tab_table.setItem(i, j, item)
 
-            if user_dic[user]['job_num']:
-                pass_rate = round((100 * float(user_dic[user]['done_num']) / float(user_dic[user]['job_num'])), 1)
+                # Fill "Pass_Rate" item
+                j = j + 1
+                pass_rate = 0
 
-            item = QTableWidgetItem()
-            item.setData(Qt.DisplayRole, pass_rate)
-            self.users_tab_table.setItem(i, j, item)
+                if user_dic[user]['job_num']:
+                    pass_rate = round((100 * float(user_dic[user]['done_num']) / float(user_dic[user]['job_num'])), 1)
 
-            # Fill "Total_Rusage_Mem" item
-            j = j + 1
-            item = QTableWidgetItem()
-            total_rusage_mem = round(float(user_dic[user]['rusage_mem']) / 1024, 1)
-            item.setData(Qt.DisplayRole, total_rusage_mem)
-            self.users_tab_table.setItem(i, j, item)
+                item = QTableWidgetItem()
+                item.setData(Qt.DisplayRole, pass_rate)
+                self.users_tab_table.setItem(i, j, item)
 
-            # Fill "Avg_Rusage_Mem" item
-            j = j + 1
-            item = QTableWidgetItem()
-            avg_rusage_mem = 0
+                # Fill "Total_Rusage_Mem" item
+                j = j + 1
+                item = QTableWidgetItem()
+                total_rusage_mem = round(float(user_dic[user]['rusage_mem']) / 1024, 1)
+                item.setData(Qt.DisplayRole, total_rusage_mem)
+                self.users_tab_table.setItem(i, j, item)
 
-            if user_dic[user]['job_num']:
-                avg_rusage_mem = round(float(user_dic[user]['rusage_mem']) / 1024 / float(user_dic[user]['job_num']), 1)
+                # Fill "Avg_Rusage_Mem" item
+                j = j + 1
+                item = QTableWidgetItem()
+                avg_rusage_mem = 0
 
-            item.setData(Qt.DisplayRole, avg_rusage_mem)
-            self.users_tab_table.setItem(i, j, item)
+                if user_dic[user]['job_num']:
+                    avg_rusage_mem = round(float(user_dic[user]['rusage_mem']) / 1024 / float(user_dic[user]['job_num']), 1)
 
-            # Fill "Total_Max_Mem" item
-            j = j + 1
-            item = QTableWidgetItem()
-            total_max_mem = round(float(user_dic[user]['max_mem']) / 1024, 1)
-            item.setData(Qt.DisplayRole, total_max_mem)
-            self.users_tab_table.setItem(i, j, item)
+                item.setData(Qt.DisplayRole, avg_rusage_mem)
+                self.users_tab_table.setItem(i, j, item)
 
-            # Fill "Avg_Max_Mem" item
-            j = j + 1
-            item = QTableWidgetItem()
-            avg_max_mem = 0
+                # Fill "Total_Max_Mem" item
+                j = j + 1
+                item = QTableWidgetItem()
+                total_max_mem = round(float(user_dic[user]['max_mem']) / 1024, 1)
+                item.setData(Qt.DisplayRole, total_max_mem)
+                self.users_tab_table.setItem(i, j, item)
 
-            if user_dic[user]['job_num']:
-                avg_max_mem = round(float(user_dic[user]['max_mem']) / 1024 / float(user_dic[user]['job_num']), 1)
+                # Fill "Avg_Max_Mem" item
+                j = j + 1
+                item = QTableWidgetItem()
+                avg_max_mem = 0
 
-            item.setData(Qt.DisplayRole, avg_max_mem)
-            self.users_tab_table.setItem(i, j, item)
+                if user_dic[user]['job_num']:
+                    avg_max_mem = round(float(user_dic[user]['max_mem']) / 1024 / float(user_dic[user]['job_num']), 1)
 
-            # Fill "Total_Mem_Waste" item
-            j = j + 1
-            item = QTableWidgetItem()
-            total_mem_waste = round((float(user_dic[user]['rusage_mem']) - float(user_dic[user]['max_mem'])) / 1024, 1)
-            item.setData(Qt.DisplayRole, total_mem_waste)
-            self.users_tab_table.setItem(i, j, item)
+                item.setData(Qt.DisplayRole, avg_max_mem)
+                self.users_tab_table.setItem(i, j, item)
 
-            # Fill "Avg_Mem_Waste" item
-            j = j + 1
-            item = QTableWidgetItem()
-            avg_mem_waste = 0
+                # Fill "Total_Mem_Waste" item
+                j = j + 1
+                item = QTableWidgetItem()
+                total_mem_waste = round((float(user_dic[user]['rusage_mem']) - float(user_dic[user]['max_mem'])) / 1024, 1)
+                item.setData(Qt.DisplayRole, total_mem_waste)
+                self.users_tab_table.setItem(i, j, item)
 
-            if user_dic[user]['job_num']:
-                avg_mem_waste = round((float(user_dic[user]['rusage_mem']) - float(user_dic[user]['max_mem'])) / 1024 / float(user_dic[user]['job_num']), 1)
+                # Fill "Avg_Mem_Waste" item
+                j = j + 1
+                item = QTableWidgetItem()
+                avg_mem_waste = 0
 
-            item.setData(Qt.DisplayRole, avg_mem_waste)
-            self.users_tab_table.setItem(i, j, item)
+                if user_dic[user]['job_num']:
+                    avg_mem_waste = round((float(user_dic[user]['rusage_mem']) - float(user_dic[user]['max_mem'])) / 1024 / float(user_dic[user]['job_num']), 1)
 
-        self.users_tab_table.setSortingEnabled(True)
-        my_show_message.terminate()
-        my_show_message.wait(3000)
+                item.setData(Qt.DisplayRole, avg_mem_waste)
+                self.users_tab_table.setItem(i, j, item)
+
+            self.users_tab_table.setSortingEnabled(True)
+
+        finally:
+            my_show_message.terminate()
+            my_show_message.wait(3000)
 
     def get_user_info(self):
         """
@@ -3821,56 +4337,63 @@ Made with ❤️  by liyanqing.1987
                 else:
                     select_condition = 'WHERE queue IN ' + str(tuple(specified_queue_list))
 
-        while current_date <= end_date:
-            # Get all user/date history data
-            current_date_string = current_date.toString('yyyyMMdd')
-            current_date = current_date.addDays(1)
-            user_db_file = str(self.cluster_db_path) + '/user/' + str(current_date_string) + '.db'
+        try:
+            while current_date <= end_date:
+                # Get all user/date history data
+                current_date_string = current_date.toString('yyyyMMdd')
+                current_date = current_date.addDays(1)
+                user_db_file = str(self.cluster_db_path) + '/user/' + str(current_date_string) + '.db'
 
-            if os.path.exists(user_db_file):
-                (user_db_file_connect_result, user_db_conn) = common_sqlite3.connect_db_file(user_db_file)
+                if os.path.exists(user_db_file):
+                    (user_db_file_connect_result, user_db_conn) = common_sqlite3.connect_db_file(user_db_file)
 
-                if user_db_file_connect_result == 'failed':
-                    common.bprint(f'Failed on connecting user database file "{user_db_file}".', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
-                else:
-                    user_table_list = common_sqlite3.get_sql_table_list(user_db_file, user_db_conn)
-                    # Resolve specified_user_list once per db: exact-preferred
-                    # (exact match wins; fuzzy only when no exact match)
-                    all_user_list = [re.sub(r'^user_', '', t) for t in user_table_list if t.startswith('user_')]
-                    matched_user_list = common.match_exact_or_fuzzy(specified_user_list, all_user_list) if specified_user_list else []
+                    if user_db_file_connect_result == 'failed':
+                        common.bprint(f'Failed on connecting user database file "{user_db_file}".', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
 
-                    for user_table_name in user_table_list:
-                        user = re.sub(r'^user_', '', user_table_name)
+                        # connect_db_file returns ('failed', '') here; calling
+                        # close() on it would raise out of this slot and qFatal
+                        # the whole GUI — skip this date instead
+                        continue
+                    else:
+                        user_table_list = common_sqlite3.get_sql_table_list(user_db_file, user_db_conn)
+                        # Resolve specified_user_list once per db: exact-preferred
+                        # (exact match wins; fuzzy only when no exact match)
+                        all_user_list = [re.sub(r'^user_', '', t) for t in user_table_list if t.startswith('user_')]
+                        matched_user_list = common.match_exact_or_fuzzy(specified_user_list, all_user_list) if specified_user_list else []
 
-                        if (not specified_user_list) or (user in matched_user_list):
-                            user_dic.setdefault(user, {'job_num': 0, 'done_num': 0, 'exit_num': 0, 'rusage_mem': 0, 'max_mem': 0})
-                            data_dic = common_sqlite3.get_sql_table_data(user_db_file, user_db_conn, user_table_name, ['status', 'rusage_mem', 'max_mem'], select_condition)
+                        for user_table_name in user_table_list:
+                            user = re.sub(r'^user_', '', user_table_name)
 
-                            if data_dic:
-                                for i, status in enumerate(data_dic['status']):
-                                    user_dic[user]['job_num'] += 1
-                                    user_dic['ALL']['job_num'] += 1
+                            if (not specified_user_list) or (user in matched_user_list):
+                                user_dic.setdefault(user, {'job_num': 0, 'done_num': 0, 'exit_num': 0, 'rusage_mem': 0, 'max_mem': 0})
+                                data_dic = common_sqlite3.get_sql_table_data(user_db_file, user_db_conn, user_table_name, ['status', 'rusage_mem', 'max_mem'], select_condition)
 
-                                    if status == 'DONE':
-                                        user_dic[user]['done_num'] += 1
-                                        user_dic['ALL']['done_num'] += 1
-                                    elif status == 'EXIT':
-                                        user_dic[user]['exit_num'] += 1
-                                        user_dic['ALL']['exit_num'] += 1
+                                if data_dic:
+                                    for i, status in enumerate(data_dic['status']):
+                                        user_dic[user]['job_num'] += 1
+                                        user_dic['ALL']['job_num'] += 1
 
-                                    rusage_mem = common.safe_float(data_dic['rusage_mem'][i])
-                                    max_mem = common.safe_float(data_dic['max_mem'][i])
+                                        if status == 'DONE':
+                                            user_dic[user]['done_num'] += 1
+                                            user_dic['ALL']['done_num'] += 1
+                                        elif status == 'EXIT':
+                                            user_dic[user]['exit_num'] += 1
+                                            user_dic['ALL']['exit_num'] += 1
 
-                                    user_dic[user]['rusage_mem'] += rusage_mem
-                                    user_dic['ALL']['rusage_mem'] += rusage_mem
-                                    user_dic[user]['max_mem'] += max_mem
-                                    user_dic['ALL']['max_mem'] += max_mem
+                                        rusage_mem = common.safe_float(data_dic['rusage_mem'][i])
+                                        max_mem = common.safe_float(data_dic['max_mem'][i])
 
-                user_db_conn.close()
+                                        user_dic[user]['rusage_mem'] += rusage_mem
+                                        user_dic['ALL']['rusage_mem'] += rusage_mem
+                                        user_dic[user]['max_mem'] += max_mem
+                                        user_dic['ALL']['max_mem'] += max_mem
+
+                    user_db_conn.close()
+        finally:
+            my_show_message.terminate()
+            my_show_message.wait(3000)
 
         time.sleep(0.01)
-        my_show_message.terminate()
-        my_show_message.wait(3000)
 
         return user_dic
 # ============================================================================
@@ -3895,7 +4418,12 @@ Made with ❤️  by liyanqing.1987
         self.queues_tab_frame0.setFrameShadow(QFrame.Raised)
         self.queues_tab_frame0.setFrameShape(QFrame.Box)
 
+        # chartFrame objectName: the SLOT/MEM sub-tabs QTabWidget does not
+        # paint the strip right of the last tab under Fusion+QSS, so this
+        # wrapping frame fills it with CHART_FRAME_BG — same fix as the JOB
+        # page MEMORY/IDLE_FACTOR frame and the AI ANALYZE frame
         self.queues_tab_frame1 = QFrame(self.queues_tab)
+        self.queues_tab_frame1.setObjectName('chartFrame')
         self.queues_tab_frame1.setFrameShadow(QFrame.Raised)
         self.queues_tab_frame1.setFrameShape(QFrame.Box)
 
@@ -3943,7 +4471,7 @@ Made with ❤️  by liyanqing.1987
         # the queue table and filter row stay interactive; hidden once a load
         # is triggered
         self.queues_tab_hint_label = self._make_empty_hint(
-            self.queues_tab_frame1.layout(), 0, 0, 2, 1, 'Click "Check" button to load queue PEND/RUN curve information.'
+            self.queues_tab_frame1.layout(), 0, 0, 2, 1, 'Click "Check" button to load queue SLOT/MEM curve information.'
         )
 
         # Splitter ratio: left_pct = table width %. Adjust to taste (0-100)
@@ -3952,7 +4480,13 @@ Made with ❤️  by liyanqing.1987
     def gen_queues_tab_table(self):
         self.queues_tab_table.setShowGrid(True)
         self.queues_tab_table.setSortingEnabled(False)
-        self.queues_tab_table_title_list = ['QUEUE', 'SLOTS', 'PEND', 'RUN']
+        # NCPUS/MEM(TB): member-host physical totals (lshosts), the same
+        # aggregation basis as SLOTS — shown next to it so a queue's virtual
+        # slot count reads against its real cores and memory. Cluster queues
+        # are hundreds of TB, so the table shows TB (1 decimal) instead of GB.
+        # RUN/PEND sit right after NCPUS so the counted states read together;
+        # MEM(TB) trails as a slow-moving capacity figure.
+        self.queues_tab_table_title_list = ['QUEUE', 'SLOTS', 'NCPUS', 'RUN', 'PEND', 'MEM(TB)']
 
         first_build = self.queues_tab_table.columnCount() != len(self.queues_tab_table_title_list)
 
@@ -3962,17 +4496,21 @@ Made with ❤️  by liyanqing.1987
         self.queues_tab_table.setHorizontalHeaderLabels(self.queues_tab_table_title_list)
 
         if first_build:
-            self.queues_tab_table.setColumnWidth(1, 86)  # min 86
-            self.queues_tab_table.setColumnWidth(2, 86)  # min 80
-            self.queues_tab_table.setColumnWidth(3, 86)  # min 71
+            self.queues_tab_table.setColumnWidth(1, 86)  # min 86   SLOTS
+            self.queues_tab_table.setColumnWidth(2, 80)  # min 74   NCPUS
+            self.queues_tab_table.setColumnWidth(3, 74)  # min 68   RUN
+            self.queues_tab_table.setColumnWidth(4, 74)  # min 74   PEND
+            self.queues_tab_table.setColumnWidth(5, 90)  # min 84   MEM(TB)
             common_pyqt5.auto_size_table_columns(self.queues_tab_table, flex_cols=[0])
 
-        # Fresh LSF bhosts/queues/queue_host information
+        # Fresh LSF bhosts/queues/queue_host/lshosts information
         self.fresh_lsf_info('bhosts')
         self.fresh_lsf_info('bqueues')
         self.fresh_lsf_info('queue_host')
+        self.fresh_lsf_info('lshosts')
 
         bhosts_index_dic = {host: i for (i, host) in enumerate(self.bhosts_dic.get('HOST_NAME', []))}
+        lshosts_index_dic = {host: i for (i, host) in enumerate(self.lshosts_dic.get('HOST_NAME', []))}
 
         # Fill self.queues_tab_table items
         self.queues_tab_table.setRowCount(0)
@@ -4001,6 +4539,12 @@ Made with ❤️  by liyanqing.1987
             j = 0
             item = QTableWidgetItem(queue)
             item.setFont(QFont('song', 9, QFont.Bold))
+
+            # lost_and_found is a whole-row problem, so mark the queue name
+            # itself (same column as the Host column on the HOSTS tab)
+            if queue == 'lost_and_found':
+                item.setForeground(QBrush(QColor(STATUS_EXIT)))
+
             self.queues_tab_table.setItem(i, j, item)
 
             # Fill "SLOTS" item
@@ -4025,14 +4569,40 @@ Made with ❤️  by liyanqing.1987
 
             item = QTableWidgetItem()
 
-            if queue == 'lost_and_found':
-                item.setForeground(QBrush(QColor(STATUS_EXIT)))
-
             if total == 'N/A':
                 item.setData(Qt.DisplayRole, str(total))
             else:
                 item.setData(Qt.DisplayRole, int(total))
 
+            self.queues_tab_table.setItem(i, j, item)
+
+            # Fill "NCPUS" item: member-host physical cores (lshosts), same
+            # aggregation basis as SLOTS above. MEM(TB) comes from the same
+            # call but is filled last.
+            j = j + 1
+            (queue_ncpus, queue_mem_gb) = ('N/A', 'N/A') if queue == 'lost_and_found' else self.queue_resource_sum(queue, lshosts_index_dic)
+
+            item = QTableWidgetItem()
+
+            if queue_ncpus == 'N/A':
+                item.setData(Qt.DisplayRole, queue_ncpus)
+            else:
+                item.setData(Qt.DisplayRole, int(queue_ncpus))
+
+            self.queues_tab_table.setItem(i, j, item)
+
+            # Fill "RUN" item
+            j = j + 1
+
+            if i == len(queue_list) - 1:
+                run = str(run_sum)
+            else:
+                run = self.bqueues_dic['RUN'][index]
+                run_sum += int(run)
+
+            item = QTableWidgetItem()
+            item.setFont(QFont('song', 9, QFont.Bold))
+            item.setData(Qt.DisplayRole, int(run))
             self.queues_tab_table.setItem(i, j, item)
 
             # Fill "PEND" item
@@ -4048,23 +4618,21 @@ Made with ❤️  by liyanqing.1987
             item.setFont(QFont('song', 9, QFont.Bold))
 
             if int(pend) > 0:
-                item.setForeground(QBrush(QColor(STATUS_PEND)))
+                # Amber like the PEND curve in the SLOT chart below
+                item.setForeground(QBrush(QColor(STATUS_WARN)))
 
             item.setData(Qt.DisplayRole, int(pend))
             self.queues_tab_table.setItem(i, j, item)
 
-            # Fill "RUN" item
+            # Fill "MEM(TB)" item: member-host physical memory total (lshosts)
             j = j + 1
-
-            if i == len(queue_list) - 1:
-                run = str(run_sum)
-            else:
-                run = self.bqueues_dic['RUN'][index]
-                run_sum += int(run)
-
             item = QTableWidgetItem()
-            item.setFont(QFont('song', 9, QFont.Bold))
-            item.setData(Qt.DisplayRole, int(run))
+
+            if queue_mem_gb == 'N/A':
+                item.setData(Qt.DisplayRole, queue_mem_gb)
+            else:
+                item.setData(Qt.DisplayRole, round(queue_mem_gb / 1024, 1))
+
             self.queues_tab_table.setItem(i, j, item)
 
         self.queues_tab_table.setSortingEnabled(True)
@@ -4092,10 +4660,13 @@ Made with ❤️  by liyanqing.1987
     def refresh_queues_tab_table(self):
         my_show_message = ShowMessage('Info', 'Loading queue information, please wait ...', persistent=True)
         my_show_message.start()
-        self.gen_queues_tab_table()
-        time.sleep(0.01)
-        my_show_message.terminate()
-        my_show_message.wait(3000)
+
+        try:
+            self.gen_queues_tab_table()
+            time.sleep(0.01)
+        finally:
+            my_show_message.terminate()
+            my_show_message.wait(3000)
 
     def gen_queues_tab_frame0(self):
         # "Queue" item
@@ -4186,40 +4757,40 @@ Made with ❤️  by liyanqing.1987
         If click the RUN number, jump to the JOBS Tab and show the queue RUN jobs.
         """
         if item is not None:
+            # Column indices follow queues_tab_table_title_list; resolve them
+            # by header name so inserting a column cannot silently shift a
+            # click target (NCPUS/MEM insertion broke the old hard-coded 2/3)
+            column_of = self.queues_tab_table_title_list.index
             current_row = self.queues_tab_table.currentRow()
-            queue = self.queues_tab_table.item(current_row, 0).text().strip()
-            pend_num = self.queues_tab_table.item(current_row, 2).text().strip()
-            run_num = self.queues_tab_table.item(current_row, 3).text().strip()
+            queue = self.queues_tab_table.item(current_row, column_of('QUEUE')).text().strip()
+            pend_num = self.queues_tab_table.item(current_row, column_of('PEND')).text().strip()
+            run_num = self.queues_tab_table.item(current_row, column_of('RUN')).text().strip()
 
-            if item.column() == 0:
+            if item.column() == column_of('QUEUE'):
                 common.bprint(f'Checking queue "{queue}".', date_format='%Y-%m-%d %H:%M:%S')
 
                 self.set_queues_tab_queue_combo(checked_queue_list=[queue])
                 self.update_queues_tab_info()
-            elif item.column() == 2:
+            elif item.column() == column_of('PEND'):
                 if (pend_num != '') and (int(pend_num) > 0):
-                    self._ensure_inner_tab_built(self.jobs_tab)
-                    self.set_jobs_tab_status_combo(checked_status_list=['PEND', ])
-                    self.set_jobs_tab_queue_combo(checked_queue_list=[queue, ])
-                    self.set_jobs_tab_host_line()
-                    self.jobs_tab_user_line.setText('')
-                    self.gen_jobs_tab_table()
-                    self.main_tab.setCurrentWidget(self.jobs_tab)
-            elif item.column() == 3:
+                    self.prepare_jobs_drilldown(status_list=['PEND', ], queue_list=[queue, ])
+            elif item.column() == column_of('RUN'):
                 if (run_num != '') and (int(run_num) > 0):
-                    self._ensure_inner_tab_built(self.jobs_tab)
-                    self.set_jobs_tab_status_combo(checked_status_list=['RUN', ])
-                    self.set_jobs_tab_queue_combo(checked_queue_list=[queue, ])
-                    self.set_jobs_tab_host_line()
-                    self.jobs_tab_user_line.setText('')
-                    self.gen_jobs_tab_table()
-                    self.main_tab.setCurrentWidget(self.jobs_tab)
+                    self.prepare_jobs_drilldown(status_list=['RUN', ], queue_list=[queue, ])
 
             # Refresh the queue table last, after the jump target is prepared
             self.gen_queues_tab_table()
 
     def gen_queues_tab_frame1(self):
-        # self.queues_tab_frame1
+        # Two chart sub-tabs, mirroring the JOB tab's MEMORY/IDLE_FACTOR pair:
+        # SLOT keeps the existing SLOTS/RUN/PEND (virtual) counts plus an
+        # NCPUS reference line; MEM shows the member-host memory total (TB).
+        self.queues_tab_chart_tab = QTabWidget(self.queues_tab_frame1)
+        self.queues_tab_chart_tab.setObjectName('chartTab')
+        self.queues_tab_chart_tab.setTabBar(common_pyqt5.BoldAwareTabBar())
+
+        # SLOT sub-tab (SLOTS/RUN/PEND)
+        slot_widget = QWidget()
         self.queues_tab_num_canvas = common_pyqt5.FigureCanvasQTAgg()
         self.queues_tab_num_toolbar = common_pyqt5.NavigationToolbar2QT(self.queues_tab_num_canvas, self)
 
@@ -4227,10 +4798,33 @@ Made with ❤️  by liyanqing.1987
             fig = self.queues_tab_num_canvas.figure
             fig.set_facecolor(theme.CHART_COLORS[True]['figure_face'])
 
+        slot_layout = QVBoxLayout()
+        slot_layout.setContentsMargins(0, 0, 0, 0)
+        slot_layout.addWidget(self.queues_tab_num_toolbar)
+        slot_layout.addWidget(self.queues_tab_num_canvas, 1)
+        slot_widget.setLayout(slot_layout)
+
+        # MEM sub-tab (member-host memory totals)
+        resource_widget = QWidget()
+        self.queues_tab_resource_canvas = common_pyqt5.FigureCanvasQTAgg()
+        self.queues_tab_resource_toolbar = common_pyqt5.NavigationToolbar2QT(self.queues_tab_resource_canvas, self)
+
+        if self.dark_mode:
+            fig = self.queues_tab_resource_canvas.figure
+            fig.set_facecolor(theme.CHART_COLORS[True]['figure_face'])
+
+        resource_layout = QVBoxLayout()
+        resource_layout.setContentsMargins(0, 0, 0, 0)
+        resource_layout.addWidget(self.queues_tab_resource_toolbar)
+        resource_layout.addWidget(self.queues_tab_resource_canvas, 1)
+        resource_widget.setLayout(resource_layout)
+
+        self.queues_tab_chart_tab.addTab(slot_widget, 'SLOT')
+        self.queues_tab_chart_tab.addTab(resource_widget, 'MEM')
+
         # self.queues_tab_frame1 - Grid
         queues_tab_frame1_grid = QGridLayout()
-        queues_tab_frame1_grid.addWidget(self.queues_tab_num_toolbar, 0, 0)
-        queues_tab_frame1_grid.addWidget(self.queues_tab_num_canvas, 1, 0)
+        queues_tab_frame1_grid.addWidget(self.queues_tab_chart_tab, 0, 0)
         self.queues_tab_frame1.setLayout(queues_tab_frame1_grid)
 
     def update_queues_tab_frame1(self):
@@ -4248,10 +4842,11 @@ Made with ❤️  by liyanqing.1987
         date_list = list(queue_date_dic.keys())
         date_list.sort()
 
-        # Get total_list, pend_list, run_list
+        # Get total_list, pend_list, run_list, ncpus_list
         total_list = []
         pend_list = []
         run_list = []
+        ncpus_list = []
 
         for i, date in enumerate(date_list):
             # Switch date format
@@ -4267,7 +4862,57 @@ Made with ❤️  by liyanqing.1987
             run_num = sum(queue_date_dic[date][queue]['run'] for queue in queue_date_dic[date])
             run_list.append(run_num)
 
-        self.draw_queues_tab_num_curve(fig, queue_list, date_list, total_list, pend_list, run_list)
+            # None (pre-migration day) lets the overlay break, not drop to 0;
+            # a day is unknown if every selected queue reports None for it
+            day_ncpus = [queue_date_dic[date][queue]['ncpus'] for queue in queue_date_dic[date]]
+            ncpus_list.append(sum(day_ncpus) if None not in day_ncpus else None)
+
+        # Only draw the NCPUS overlay when the column actually has data — a
+        # window before the sampler wrote NCPUS would otherwise show a flat 0
+        # line at the axis bottom
+        ncpus_list = ncpus_list if any(value is not None for value in ncpus_list) else None
+
+        self.draw_queues_tab_num_curve(fig, queue_list, date_list, total_list, pend_list, run_list, ncpus_list)
+
+        # MEM sub-tab shares the same query window, so both tabs refresh on one
+        # "Check" click instead of two separate loads
+        self.update_queues_tab_mem_frame(queue_date_dic)
+
+    def update_queues_tab_mem_frame(self, queue_date_dic=None):
+        """
+        Draw the member-host MEM totals for the selected queues on the MEM
+        sub-tab.
+        """
+        fig = self.queues_tab_resource_canvas.figure
+        fig.clear()
+        self.queues_tab_resource_canvas.draw()
+
+        if queue_date_dic is None:
+            queue_list = list(self.queues_tab_queue_combo.selectedItems().values())
+            queue_date_dic = self.get_queue_job_num_list(queue_list)
+
+        date_list = list(queue_date_dic.keys())
+        date_list.sort()
+
+        mem_list = []
+
+        for i, date in enumerate(date_list):
+            if self.enable_queue_detail:
+                date_list[i] = datetime.datetime.strptime(date_list[i], '%Y%m%d_%H%M%S')
+            else:
+                date_list[i] = datetime.datetime.strptime(date_list[i], '%Y%m%d')
+
+            # None (pre-migration day) leaves a gap instead of a fake drop to 0
+            day_mem = [queue_date_dic[date][queue]['mem'] for queue in queue_date_dic[date]]
+            mem_list.append(sum(day_mem) if None not in day_mem else None)
+
+        # Same guard as NCPUS above: a window with no MEM data must not draw a
+        # flat 0 TB line that reads as "this queue has zero memory". The canvas
+        # is already cleared above, so returning leaves an empty chart.
+        if not any(value is not None for value in mem_list):
+            return
+
+        self.draw_queues_tab_mem_curve(fig, date_list, mem_list)
 
     def gen_queues_tab_frame2(self):
         # self.queues_tab_frame2
@@ -4284,13 +4929,12 @@ Made with ❤️  by liyanqing.1987
         """
         self.queues_tab_text.clear()
         selected_queue_dic = self.queues_tab_queue_combo.selectedItems()
+        command = queues_detail_command(list(selected_queue_dic.values()))
 
-        if selected_queue_dic:
-            selected_queues = ' '.join(selected_queue_dic.values())
-            command = 'bqueues -l ' + str(selected_queues)
+        if command:
             (return_code, stdout, stderr) = common.run_command(command)
 
-            for (i, line) in enumerate(str(stdout, 'utf-8').split('\n')):
+            for (i, line) in enumerate(common_lsf.decode_output(stdout).split('\n')):
                 line = line.strip()
 
                 if (not line) and (i == 0):
@@ -4334,7 +4978,12 @@ Made with ❤️  by liyanqing.1987
                     end_time = str(end_date) + ' 23:59:59'
                     end_second = time.mktime(time.strptime(end_time, '%Y-%m-%d %H:%M:%S'))
                     select_condition = 'WHERE sample_second>=' + str(begin_second) + ' AND sample_second<=' + str(end_second)
-                    data_dic = common_sqlite3.get_sql_table_data(queue_db_file, queue_db_conn, table_name, ['sample_time', 'TOTAL', 'PEND', 'RUN'], select_condition)
+                    # No explicit key_list: get_sql_table_data rejects the whole
+                    # query when any requested key is absent, and NCPUS/MEM only
+                    # exist after a v2 sampler migrated the table. Asking for all
+                    # columns keeps TOTAL/PEND/RUN readable on a not-yet-migrated
+                    # db (the NCPUS/MEM branches below are already NULL-guarded).
+                    data_dic = common_sqlite3.get_sql_table_data(queue_db_file, queue_db_conn, table_name, None, select_condition)
 
                     if not data_dic:
                         common.bprint(f'Queue pend/run job number information is empty for "{queue}".', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
@@ -4347,23 +4996,44 @@ Made with ❤️  by liyanqing.1987
                             else:
                                 date = re.sub(r'_.*', '', sample_time)
 
-                            tmp_date_dic.setdefault(date, {'total': [], 'pend': [], 'run': []})
+                            tmp_date_dic.setdefault(date, {'total': [], 'pend': [], 'run': [], 'ncpus': [], 'mem': []})
                             tmp_date_dic[date]['total'].append(_safe_int(data_dic['TOTAL'][i]))
                             tmp_date_dic[date]['pend'].append(_safe_int(data_dic['PEND'][i]))
                             tmp_date_dic[date]['run'].append(_safe_int(data_dic['RUN'][i]))
 
+                            # NCPUS/MEM land in later samplers' rows; older rows
+                            # store NULL/'', which would fake a drop to zero
+                            # before the columns existed, so only real values are
+                            # appended. MEM is written as a float string, so it
+                            # goes through float() (safe_int would floor it to 0)
+                            if data_dic.get('NCPUS') and data_dic['NCPUS'][i] not in (None, ''):
+                                tmp_date_dic[date]['ncpus'].append(_safe_int(data_dic['NCPUS'][i]))
+
+                            if data_dic.get('MEM') and data_dic['MEM'][i] not in (None, ''):
+                                try:
+                                    tmp_date_dic[date]['mem'].append(float(data_dic['MEM'][i]))
+                                except (TypeError, ValueError):
+                                    pass
+
                         for date in tmp_date_dic.keys():
                             queue_date_dic.setdefault(date, {})
-                            queue_date_dic[date].setdefault(queue, {'total': [], 'pend': [], 'run': []})
+                            queue_date_dic[date].setdefault(queue, {'total': [], 'pend': [], 'run': [], 'ncpus': [], 'mem': []})
                             queue_date_dic[date][queue]['total'] = int(sum(tmp_date_dic[date]['total']) / len(tmp_date_dic[date]['total']))
                             queue_date_dic[date][queue]['pend'] = int(sum(tmp_date_dic[date]['pend']) / len(tmp_date_dic[date]['pend']))
                             queue_date_dic[date][queue]['run'] = int(sum(tmp_date_dic[date]['run']) / len(tmp_date_dic[date]['run']))
+                            # A day whose NCPUS/MEM rows are all NULL (pre-migration)
+                            # has no samples in these lists: keep None so the plot
+                            # layer leaves a gap instead of drawing a fake drop to 0
+                            queue_date_dic[date][queue]['ncpus'] = int(sum(tmp_date_dic[date]['ncpus']) / len(tmp_date_dic[date]['ncpus'])) if tmp_date_dic[date]['ncpus'] else None
+                            # MEM is a GB float from the sampler (round(...,1)); keep
+                            # one decimal here too instead of int()-truncating it
+                            queue_date_dic[date][queue]['mem'] = round(sum(tmp_date_dic[date]['mem']) / len(tmp_date_dic[date]['mem']), 1) if tmp_date_dic[date]['mem'] else None
 
                 queue_db_conn.close()
 
         return queue_date_dic
 
-    def draw_queues_tab_num_curve(self, fig, queue_list, date_list, total_list, pend_list, run_list):
+    def draw_queues_tab_num_curve(self, fig, queue_list, date_list, total_list, pend_list, run_list, ncpus_list=None):
         """
         Draw RUN/PEND job num curve for specified queue(s).
         """
@@ -4384,19 +5054,71 @@ Made with ❤️  by liyanqing.1987
         else:
             lw = theme.CHART_LINEWIDTH
 
+        # Legend order mirrors the table columns: SLOTS, NCPUS, RUN, PEND
         axes.plot(date_list, total_list, color=theme.CHART_SERIES[0], linewidth=lw, label='SLOTS')
         axes.fill_between(date_list, total_list, color=theme.CHART_SERIES[0], alpha=0.12)
+
+        # NCPUS (member-host cores) shares the count axis as the physical
+        # reference the virtual SLOTS total reads against. Pink: the SLOTS blue
+        # and NCPUS pink can coincide (slots == cores on non-oversubscribed
+        # hosts), so the pair must stay distinguishable where they overlap —
+        # blue+pink reads as a distinct purple blend instead of merging into a
+        # thicker line. Pink is also far from RUN green and PEND amber.
+        if ncpus_list:
+            # None marks a pre-migration day: NaN breaks the line there so the
+            # overlay does not dip to 0 at the migration boundary
+            ncpus_plot = [float('nan') if value is None else value for value in ncpus_list]
+            axes.plot(date_list, ncpus_plot, color=theme.CHART_SERIES[5], linewidth=lw, label='NCPUS')
+
         axes.plot(date_list, run_list, color=theme.CHART_RUN_COLOR, linewidth=lw, label='RUN')
         axes.fill_between(date_list, run_list, color=theme.CHART_RUN_COLOR, alpha=0.12)
         axes.plot(date_list, pend_list, color=theme.CHART_PEND_COLOR, linewidth=lw, label='PEND')
         axes.fill_between(date_list, pend_list, color=theme.CHART_PEND_COLOR, alpha=0.15)
-        axes.legend(loc='upper right', frameon=False)
+
+        # Pin the legend order explicitly: when ncpus_list is empty NCPUS is
+        # not plotted, and the default legend would silently drop it instead
+        # of keeping the fixed SLOTS/NCPUS/RUN/PEND reading order
+        legend_order = ['SLOTS', 'NCPUS', 'RUN', 'PEND']
+        handles, labels = axes.get_legend_handles_labels()
+        ordered = [(handles[labels.index(name)], name) for name in legend_order if name in labels]
+        axes.legend([handle for (handle, _name) in ordered],
+                    [name for (_handle, name) in ordered],
+                    loc='upper right', frameon=False)
+
         axes.tick_params(axis='x', rotation=15)
         common_pyqt5.style_axes(axes, dark_mode=self.dark_mode,
-                                 title='Trends of RUN/PEND number for queues "' + str(queue_string) + '"',
+                                 title='Trends of SLOTS/NCPUS/RUN/PEND for queues "' + str(queue_string) + '"',
                                  xlabel='Sample Time' if self.enable_queue_detail else 'Sample Date',
                                  ylabel='Num')
         self.queues_tab_num_canvas.draw()
+
+    def draw_queues_tab_mem_curve(self, fig, date_list, mem_list):
+        """
+        Draw the member-host MEM totals for specified queue(s).
+        """
+        axes = fig.add_subplot(111)
+
+        if self.enable_queue_detail:
+            lw = theme.CHART_LINEWIDTH_DETAIL
+        else:
+            lw = theme.CHART_LINEWIDTH
+
+        # The db stores GB; cluster-scale totals are hundreds of TB, so the
+        # curve reads TB. Memory green, the same semantic colour the HOSTS/
+        # LOAD pages use for memory series.
+        # None marks a day before the NCPUS/MEM columns existed; matplotlib
+        # breaks the line at NaN, so unknown days leave a gap rather than a 0 dip
+        mem_tb_list = [float('nan') if mem_gb is None else round(mem_gb / 1024, 2) for mem_gb in mem_list]
+
+        axes.plot(date_list, mem_tb_list, color=theme.CHART_MEM_COLOR, linewidth=lw, label='MEM (TB)')
+        axes.fill_between(date_list, mem_tb_list, color=theme.CHART_MEM_COLOR, alpha=0.12)
+        axes.legend(loc='upper right', frameon=False)
+        axes.tick_params(axis='x', rotation=15)
+        common_pyqt5.style_axes(axes, dark_mode=self.dark_mode,
+                                 title='Member-host MEM totals for selected queues',
+                                 xlabel='Sample Time' if self.enable_queue_detail else 'Sample Date',
+                                 ylabel='MEM (TB)')
+        self.queues_tab_resource_canvas.draw()
 # ============================================================================
 # For queues TAB (end)
 # ============================================================================
@@ -4870,7 +5592,7 @@ Made with ❤️  by liyanqing.1987
         group 项(留给用户手动选),而是重置回 ALL。blockSignals 防止 setChecked
         触发 currentTextChanged 回调 enforce_utilization_tab_queue_all,与
         Queue 侧互斥形成递归(切 Cluster 批量 set 时 RecursionError 崩溃,
-        或第一个 group adamd 漏选)。
+        或第一个 group 项漏选)。
         """
         self.utilization_tab_group_combo.blockSignals(True)
 
@@ -4913,10 +5635,13 @@ Made with ❤️  by liyanqing.1987
         if queue_utilization_dic:
             my_show_message = ShowMessage('Info', 'Rendering utilization table ...', persistent=True)
             my_show_message.start()
-            self.gen_utilization_tab_table(queue_utilization_dic)
-            self.update_utilization_tab_frame1()
-            my_show_message.terminate()
-            my_show_message.wait(3000)
+
+            try:
+                self.gen_utilization_tab_table(queue_utilization_dic)
+                self.update_utilization_tab_frame1()
+            finally:
+                my_show_message.terminate()
+                my_show_message.wait(3000)
         else:
             self.update_utilization_tab_frame1()
 
@@ -5027,7 +5752,13 @@ Made with ❤️  by liyanqing.1987
 
         conn.close()
 
-        return sorted(list(all_queues)), mapping_matrix, current_queue_list
+        # all_queues only holds queues with a row inside the window, but
+        # bsample writes a mapping row only when it changes. A queue whose
+        # membership never changed therefore has no window row and would be
+        # dropped from the return value while still present in mapping_matrix
+        # — the ALL row then averages over a subset of hosts. current_mapping
+        # is seeded from the whole table, so the union is the true queue set.
+        return sorted(set(all_queues) | set(current_mapping.keys())), mapping_matrix, current_queue_list
 
     def get_historical_host_group_mapping(self, db_path, begin_second, end_second):
         """
@@ -5166,7 +5897,11 @@ Made with ❤️  by liyanqing.1987
 
         conn.close()
 
-        return sorted(list(all_groups)), mapping_matrix, current_group_list
+        # Same gap as get_historical_queue_host_mapping: all_groups only holds
+        # groups with a change row inside the window, so a group whose
+        # membership stayed constant is dropped even though the matrix carries
+        # it. Union with the seeded current_mapping to keep stable groups.
+        return sorted(set(all_groups) | set(current_mapping.keys())), mapping_matrix, current_group_list
 
     def get_queue_utilization_info(self):
         """
@@ -5177,213 +5912,190 @@ Made with ❤️  by liyanqing.1987
         my_show_message = ShowMessage('Info', 'Loading queue utilization info ...', persistent=True)
         my_show_message.start()
 
-        # Import pandas AFTER the loading prompt is shown — pandas' first
-        # import takes ~2s, so showing the prompt first keeps the UI responsive
-        # instead of freezing for 2s before anything appears
-        import pandas as pd
+        try:
 
-        begin_date = self.utilization_tab_begin_date_edit.date().toString(Qt.ISODate)
-        original_begin_second = int(time.mktime(time.strptime(f"{begin_date} 00:00:00", '%Y-%m-%d %H:%M:%S')))
-        end_date = self.utilization_tab_end_date_edit.date().toString(Qt.ISODate)
-        original_end_second = int(time.mktime(time.strptime(f"{end_date} 23:59:59", '%Y-%m-%d %H:%M:%S')))
-        begin_second = original_begin_second
-        end_second = original_end_second
+            # Import pandas AFTER the loading prompt is shown — pandas' first
+            # import takes ~2s, so showing the prompt first keeps the UI responsive
+            # instead of freezing for 2s before anything appears
+            import pandas as pd
 
-        db_root_path = Path(self.lsf_db_root)
-        selected_cluster_dic = self.utilization_tab_cluster_combo.selectedItems()
-        selected_clusters = sorted(list(selected_cluster_dic.values())) if selected_cluster_dic else []
+            begin_date = self.utilization_tab_begin_date_edit.date().toString(Qt.ISODate)
+            original_begin_second = int(time.mktime(time.strptime(f"{begin_date} 00:00:00", '%Y-%m-%d %H:%M:%S')))
+            end_date = self.utilization_tab_end_date_edit.date().toString(Qt.ISODate)
+            original_end_second = int(time.mktime(time.strptime(f"{end_date} 23:59:59", '%Y-%m-%d %H:%M:%S')))
+            begin_second = original_begin_second
+            end_second = original_end_second
 
-        if 'ALL' in selected_clusters:
-            selected_clusters = []
+            db_root_path = Path(self.lsf_db_root)
+            selected_cluster_dic = self.utilization_tab_cluster_combo.selectedItems()
+            selected_clusters = sorted(list(selected_cluster_dic.values())) if selected_cluster_dic else []
 
-            if db_root_path.exists() and db_root_path.is_dir():
-                for entry in os.scandir(db_root_path):
-                    if entry.is_dir():
-                        selected_clusters.append(entry.name)
+            if 'ALL' in selected_clusters:
+                selected_clusters = []
 
-        # Resolve the active dimension: group when a non-ALL Group item is
-        # selected, otherwise queue
-        group_active = self._utilization_tab_group_active()
+                if db_root_path.exists() and db_root_path.is_dir():
+                    for entry in os.scandir(db_root_path):
+                        if entry.is_dir():
+                            selected_clusters.append(entry.name)
 
-        # Get the selected queue/Group (mutually exclusive; the active
-        # dimension decides the source). Uses the internal value (full name
-        # {cluster}-{name})
-        if group_active:
-            selected_entity_dic = self.utilization_tab_group_combo.selectedData()
-        else:
-            selected_entity_dic = self.utilization_tab_queue_combo.selectedData()
+            # Resolve the active dimension: group when a non-ALL Group item is
+            # selected, otherwise queue
+            group_active = self._utilization_tab_group_active()
 
-        selected_queues = list(selected_entity_dic.values()) if selected_entity_dic else []
-
-        # An empty selection in the active combo (both sides empty, or Group
-        # dimension with no Group) is treated as ALL
-        if not selected_queues:
-            selected_queues = ['ALL']
-
-        # Generate cache key (incremental-query optimisation: the key covers
-        # cluster, dimension and queue/group so identical queries reuse the
-        # cache)
-        cache_base_key = (tuple(selected_clusters), 'group' if group_active else 'queue', tuple(selected_queues), self.enable_utilization_detail)
-
-        current_time = time.time()
-        cached_full_util = None
-        cached_begin = 0
-        cached_end = 0
-
-        if cache_base_key in self.utilization_cache:
-            cached_full_util, cache_time, cached_begin, cached_end = self.utilization_cache[cache_base_key]
-
-            if current_time - cache_time < self.utilization_cache_timeout:
-                if begin_second >= cached_begin and end_second <= cached_end:
-                    common.bprint('Using cached utilization data (full hit).', date_format='%Y-%m-%d %H:%M:%S')
-                    queue_utilization_dic = {}
-
-                    for queue in cached_full_util:
-                        queue_utilization_dic[queue] = {'is_deleted': cached_full_util[queue]['is_deleted']}
-
-                        for res in ['slot', 'cpu', 'mem']:
-                            vals = []
-
-                            for ts_key, val in cached_full_util[queue][res].items():
-                                if self.enable_utilization_detail:
-                                    ts = int(time.mktime(time.strptime(ts_key, '%Y%m%d_%H%M%S')))
-                                else:
-                                    ts = int(time.mktime(time.strptime(f"{ts_key[:4]}-{ts_key[4:6]}-{ts_key[6:8]} 12:00:00", '%Y-%m-%d %H:%M:%S')))
-
-                                if begin_second <= ts <= end_second:
-                                    vals.append(val)
-
-                            if vals:
-                                queue_utilization_dic[queue][res] = round(sum(vals) / len(vals), 1)
-                            else:
-                                queue_utilization_dic[queue][res] = 0.0
-
-                    time.sleep(0.01)
-                    my_show_message.terminate()
-                    my_show_message.wait(3000)
-                    return queue_utilization_dic, cached_full_util, original_begin_second, original_end_second
-                else:
-                    common.bprint('Using cached utilization data (partial hit), only querying new time range.', date_format='%Y-%m-%d %H:%M:%S')
-                    new_begin = min(begin_second, cached_begin)
-                    new_end = max(end_second, cached_end)
-
-                    if new_begin == begin_second and new_end == end_second:
-                        cached_full_util = None
-                    else:
-                        if begin_second < cached_begin:
-                            query_begin = begin_second
-                            query_end = cached_begin
-                        else:
-                            query_begin = cached_end
-                            query_end = end_second
-
-                        begin_second, end_second = query_begin, query_end
-
-        keys_to_delete = [k for k, (_, t, _, _) in self.utilization_cache.items() if current_time - t > self.utilization_cache_timeout]
-
-        for k in keys_to_delete:
-            del self.utilization_cache[k]
-
-        if len(self.utilization_cache) > 20:
-            oldest_key = sorted(self.utilization_cache.keys(), key=lambda k: self.utilization_cache[k][1])[0]
-            del self.utilization_cache[oldest_key]
-
-        # Resolve the queue/group -> cluster mapping (dimension is group when
-        # group_active)
-        parse_full_name = self._parse_group_full_name if group_active else self._parse_queue_full_name
-        queue_cluster_map = {}
-        queue_full_name_map = {}
-        only_all_selected = len(selected_queues) == 1 and 'ALL' in selected_queues
-
-        for q in selected_queues:
-            if q == 'ALL':
-                continue
-
-            if '-' in q:
-                cluster, queue_name = parse_full_name(q)
-
-                if cluster and cluster in selected_clusters:
-                    if cluster not in queue_cluster_map:
-                        queue_cluster_map[cluster] = []
-
-                    queue_cluster_map[cluster].append(queue_name)
-                    queue_full_name_map[(cluster, queue_name)] = q
-
-        all_time_based_util = {}
-        all_queue_avg = {}
-
-        for cluster in selected_clusters:
-            cluster_db_path = db_root_path / cluster
-
-            if not cluster_db_path.exists():
-                continue
-
-            # Update message: loading historical mapping for cluster
-            time.sleep(0.01)
-            my_show_message.terminate()
-            my_show_message.wait(3000)
-            my_show_message = ShowMessage('Info', f'Loading historical mapping for cluster {cluster} ...', persistent=True)
-            my_show_message.start()
-            QApplication.processEvents()
-
-            # Get historical mapping for current cluster (queue or group
-            # dimension)
+            # Get the selected queue/Group (mutually exclusive; the active
+            # dimension decides the source). Uses the internal value (full name
+            # {cluster}-{name})
             if group_active:
-                historical_queue_list, mapping_matrix, current_queue_list = self.get_historical_host_group_mapping(str(cluster_db_path), original_begin_second, original_end_second)
+                selected_entity_dic = self.utilization_tab_group_combo.selectedData()
             else:
-                historical_queue_list, mapping_matrix, current_queue_list = self.get_historical_queue_host_mapping(str(cluster_db_path), original_begin_second, original_end_second)
+                selected_entity_dic = self.utilization_tab_queue_combo.selectedData()
 
-            if only_all_selected or 'ALL' in selected_queues:
-                cluster_process_queues = historical_queue_list
-            else:
-                cluster_process_queues = queue_cluster_map.get(cluster, [])
+            selected_queues = list(selected_entity_dic.values()) if selected_entity_dic else []
 
-            if not cluster_process_queues:
-                continue
+            # An empty selection in the active combo (both sides empty, or Group
+            # dimension with no Group) is treated as ALL
+            if not selected_queues:
+                selected_queues = ['ALL']
 
-            # Collect all hosts involved for current cluster
-            all_hosts = set()
+            # Generate cache key (incremental-query optimisation: the key covers
+            # cluster, dimension and queue/group so identical queries reuse the
+            # cache)
+            cache_base_key = (tuple(selected_clusters), 'group' if group_active else 'queue', tuple(selected_queues), self.enable_utilization_detail)
 
-            for _, _, mapping in mapping_matrix:
-                if only_all_selected or 'ALL' in selected_queues:
-                    for queue in mapping:
-                        all_hosts.update(mapping[queue])
+            current_time = time.time()
+            cached_full_util = None
+            cached_interval_list = []
+
+            if cache_base_key in self.utilization_cache:
+                cached_full_util, cache_time, cached_interval_list = self.utilization_cache[cache_base_key]
+
+                if current_time - cache_time >= self.utilization_cache_timeout:
+                    # Expired data must not leak into this query's merge below:
+                    # the cache entry is deleted, but the locals above would
+                    # otherwise still merge the stale rows
+                    cached_full_util = None
+                    cached_interval_list = []
+
+                if current_time - cache_time < self.utilization_cache_timeout:
+                    if _interval_covers(cached_interval_list, begin_second, end_second):
+                        common.bprint('Using cached utilization data (full hit).', date_format='%Y-%m-%d %H:%M:%S')
+                        queue_utilization_dic = _summarize_cached_utilization(
+                            cached_full_util, begin_second, end_second, self.enable_utilization_detail)
+
+                        time.sleep(0.01)
+                        my_show_message.terminate()
+                        my_show_message.wait(3000)
+
+                        if not queue_utilization_dic:
+                            common.bprint('No utilization data found for selected clusters and queues.', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
+                            return None
+
+                        return queue_utilization_dic, cached_full_util, original_begin_second, original_end_second
+                    else:
+                        common.bprint('Using cached utilization data (partial hit), re-querying the whole requested range and merging.', date_format='%Y-%m-%d %H:%M:%S')
+
+            keys_to_delete = [k for k, (_, t, _) in self.utilization_cache.items() if current_time - t > self.utilization_cache_timeout]
+
+            for k in keys_to_delete:
+                del self.utilization_cache[k]
+
+            if len(self.utilization_cache) > 20:
+                oldest_key = sorted(self.utilization_cache.keys(), key=lambda k: self.utilization_cache[k][1])[0]
+                del self.utilization_cache[oldest_key]
+
+            # Resolve the queue/group -> cluster mapping (dimension is group when
+            # group_active)
+            parse_full_name = self._parse_group_full_name if group_active else self._parse_queue_full_name
+            queue_cluster_map = {}
+            queue_full_name_map = {}
+            only_all_selected = len(selected_queues) == 1 and 'ALL' in selected_queues
+
+            for q in selected_queues:
+                if q == 'ALL':
+                    continue
+
+                if '-' in q:
+                    cluster, queue_name = parse_full_name(q)
+
+                    if cluster and cluster in selected_clusters:
+                        if cluster not in queue_cluster_map:
+                            queue_cluster_map[cluster] = []
+
+                        queue_cluster_map[cluster].append(queue_name)
+                        queue_full_name_map[(cluster, queue_name)] = q
+
+            all_time_based_util = {}
+            all_queue_avg = {}
+
+            for cluster in selected_clusters:
+                cluster_db_path = db_root_path / cluster
+
+                if not cluster_db_path.exists():
+                    continue
+
+                # Update message: loading historical mapping for cluster
+                time.sleep(0.01)
+                my_show_message.terminate()
+                my_show_message.wait(3000)
+                my_show_message = ShowMessage('Info', f'Loading historical mapping for cluster {cluster} ...', persistent=True)
+                my_show_message.start()
+                QApplication.processEvents()
+
+                # Get historical mapping for current cluster (queue or group
+                # dimension)
+                if group_active:
+                    historical_queue_list, mapping_matrix, current_queue_list = self.get_historical_host_group_mapping(str(cluster_db_path), original_begin_second, original_end_second)
                 else:
-                    for queue in cluster_process_queues:
-                        if queue in mapping:
+                    historical_queue_list, mapping_matrix, current_queue_list = self.get_historical_queue_host_mapping(str(cluster_db_path), original_begin_second, original_end_second)
+
+                if only_all_selected or 'ALL' in selected_queues:
+                    cluster_process_queues = historical_queue_list
+                else:
+                    cluster_process_queues = queue_cluster_map.get(cluster, [])
+
+                if not cluster_process_queues:
+                    continue
+
+                # Collect all hosts involved for current cluster
+                all_hosts = set()
+
+                for _, _, mapping in mapping_matrix:
+                    if only_all_selected or 'ALL' in selected_queues:
+                        for queue in mapping:
                             all_hosts.update(mapping[queue])
+                    else:
+                        for queue in cluster_process_queues:
+                            if queue in mapping:
+                                all_hosts.update(mapping[queue])
 
-            all_hosts = list(all_hosts)
+                all_hosts = list(all_hosts)
 
-            if not all_hosts:
-                continue
+                if not all_hosts:
+                    continue
 
-            # Update message: loading host utilization data for cluster
-            time.sleep(0.01)
-            my_show_message.terminate()
-            my_show_message.wait(3000)
-            my_show_message = ShowMessage('Info', f'Loading {len(all_hosts)} hosts data for cluster {cluster} ...', persistent=True)
-            my_show_message.start()
-            QApplication.processEvents()
+                # Update message: loading host utilization data for cluster
+                time.sleep(0.01)
+                my_show_message.terminate()
+                my_show_message.wait(3000)
+                my_show_message = ShowMessage('Info', f'Loading {len(all_hosts)} hosts data for cluster {cluster} ...', persistent=True)
+                my_show_message.start()
+                QApplication.processEvents()
 
-            df_cluster = pd.DataFrame()
+                df_cluster = pd.DataFrame()
 
-            if self.enable_utilization_detail:
-                db_file = str(cluster_db_path) + '/utilization.db'
-            else:
-                db_file = str(cluster_db_path) + '/utilization_day.db'
+                if self.enable_utilization_detail:
+                    db_file = str(cluster_db_path) + '/utilization.db'
+                else:
+                    db_file = str(cluster_db_path) + '/utilization_day.db'
 
-            if os.path.exists(db_file):
-                (result, conn) = common_sqlite3.connect_db_file(db_file)
+                if os.path.exists(db_file):
+                    (result, conn) = common_sqlite3.connect_db_file(db_file)
 
-                if result == 'passed':
-                    host_dfs = []
-
-                    for host in all_hosts:
-                        table_name = f'utilization_{host}'
-
-                        if table_name not in common_sqlite3.get_sql_table_list(db_file, conn):
-                            continue
+                    if result == 'passed':
+                        # Fetch the host-table roster once; re-querying sqlite_master
+                        # per host made the ALL case scan the schema 1,400+ times
+                        table_set = set(common_sqlite3.get_sql_table_list(db_file, conn))
+                        conn.close()
 
                         if self.enable_utilization_detail:
                             key_list = ['sample_second', 'slot', 'cpu', 'mem']
@@ -5394,160 +6106,172 @@ Made with ❤️  by liyanqing.1987
                             end_date_str = re.sub('-', '', end_date)
                             select_condition = f"WHERE sample_date BETWEEN '{begin_date_str}' AND '{end_date_str}'"
 
-                        data = common_sqlite3.get_sql_table_data(db_file, conn, table_name, key_list, select_condition)
+                        def _read_host_utilization(host):
+                            table_name = f'utilization_{host}'
 
-                        if data:
+                            if table_name not in table_set:
+                                return None
+
+                            # sqlite3 connections are thread-local: each worker
+                            # opens its own read-only connection
+                            (host_result, host_conn) = common_sqlite3.connect_db_file(db_file)
+
+                            if host_result != 'passed':
+                                return None
+
+                            try:
+                                data = common_sqlite3.get_sql_table_data(db_file, host_conn, table_name, key_list, select_condition)
+                            finally:
+                                host_conn.close()
+
+                            if not data:
+                                return None
+
                             df_host = pd.DataFrame(data)
                             df_host['host'] = host
 
                             if self.enable_utilization_detail:
                                 df_host['sample_second'] = df_host['sample_second'].astype(np.int64)
 
-                            host_dfs.append(df_host)
+                            return df_host
 
-                    if host_dfs:
-                        df_cluster = pd.concat(host_dfs, ignore_index=True)
+                        # Per-host tables are independent: read them in parallel so
+                        # the ALL case is no longer 1,400 sequential DB round-trips
+                        with ThreadPoolExecutor(max_workers=min(8, len(all_hosts))) as executor:
+                            host_dfs = [df for df in executor.map(_read_host_utilization, all_hosts) if df is not None]
 
-                    conn.close()
+                        if host_dfs:
+                            df_cluster = pd.concat(host_dfs, ignore_index=True)
 
-            for res in ['slot', 'cpu', 'mem']:
-                if res in df_cluster.columns:
-                    df_cluster[res] = pd.to_numeric(df_cluster[res], errors='coerce').fillna(0).clip(upper=100)
+                for res in ['slot', 'cpu', 'mem']:
+                    if res in df_cluster.columns:
+                        df_cluster[res] = pd.to_numeric(df_cluster[res], errors='coerce').fillna(0).clip(upper=100)
 
-            if df_cluster.empty:
-                continue
+                if df_cluster.empty:
+                    continue
 
-            # Update message: calculating utilization for cluster
+                # Update message: calculating utilization for cluster
+                time.sleep(0.01)
+                my_show_message.terminate()
+                my_show_message.wait(3000)
+                my_show_message = ShowMessage('Info', f'Calculating utilization for cluster {cluster} ...', persistent=True)
+                my_show_message.start()
+                QApplication.processEvents()
+
+                if self.enable_utilization_detail:
+                    if time.daylight:
+                        # A DST-observing zone can shift mid-range: keep the exact
+                        # per-row localtime conversion there
+                        df_cluster['time_key'] = df_cluster['sample_second'].apply(lambda x: time.strftime('%Y%m%d_%H%M%S', time.localtime(x)))
+                    else:
+                        # Vectorized equivalent of time.localtime() for a fixed
+                        # UTC offset (local = UTC - time.timezone)
+                        df_cluster['time_key'] = (pd.to_datetime(df_cluster['sample_second'], unit='s') + pd.Timedelta(seconds=-time.timezone)).dt.strftime('%Y%m%d_%H%M%S')
+
+                    df_cluster['ts'] = df_cluster['sample_second']
+                else:
+                    df_cluster['ts'] = pd.to_datetime(df_cluster['sample_date'], format='%Y%m%d').astype(np.int64) // 10**9 + 12 * 3600
+                    df_cluster['time_key'] = df_cluster['sample_date']
+
+                for slice_idx, (slice_start, slice_end, mapping) in enumerate(mapping_matrix):
+                    if slice_end - slice_start <= 0:
+                        continue
+
+                    mask = (df_cluster['ts'] >= slice_start) & (df_cluster['ts'] <= slice_end)
+                    df_slice = df_cluster[mask].copy()
+
+                    if df_slice.empty:
+                        continue
+
+                    for queue in cluster_process_queues:
+                        if queue not in mapping:
+                            continue
+
+                        full_queue_name = queue_full_name_map.get((cluster, queue), f"{cluster}-{queue}")
+
+                        if full_queue_name not in all_time_based_util:
+                            all_time_based_util[full_queue_name] = {'slot': {}, 'cpu': {}, 'mem': {}}
+                            all_queue_avg[full_queue_name] = {'is_deleted': queue not in current_queue_list}
+
+                        queue_hosts = mapping[queue]
+                        df_queue = df_slice[df_slice['host'].isin(queue_hosts)]
+
+                        if df_queue.empty:
+                            continue
+
+                        for res in ['slot', 'cpu', 'mem']:
+                            grouped = df_queue.groupby('time_key')[res].mean().round(1)
+
+                            for time_key, avg_val in grouped.items():
+                                if not self.enable_utilization_detail:
+                                    all_time_based_util[full_queue_name][res][time_key] = avg_val
+                                else:
+                                    if time_key not in all_time_based_util[full_queue_name][res]:
+                                        all_time_based_util[full_queue_name][res][time_key] = []
+
+                                    all_time_based_util[full_queue_name][res][time_key].append(avg_val)
+
+                    # Handle the current cluster's ALL queue data and merge it into
+                    # the global ALL
+                    if 'ALL' not in all_time_based_util:
+                        all_time_based_util['ALL'] = {'slot': {}, 'cpu': {}, 'mem': {}}
+                        all_queue_avg['ALL'] = {'is_deleted': False}
+
+                    all_slice_hosts = set()
+
+                    for queue in cluster_process_queues:
+                        if queue in mapping:
+                            all_slice_hosts.update(mapping[queue])
+
+                    df_all_queue = df_slice[df_slice['host'].isin(all_slice_hosts)]
+
+                    if not df_all_queue.empty:
+                        for res in ['slot', 'cpu', 'mem']:
+                            grouped = df_all_queue.groupby('time_key')[res].mean().round(1)
+
+                            for time_key, avg_val in grouped.items():
+                                if time_key not in all_time_based_util['ALL'][res]:
+                                    all_time_based_util['ALL'][res][time_key] = []
+
+                                all_time_based_util['ALL'][res][time_key].append(avg_val)
+
+            # Handle multi-value averaging in detail mode; the summarizer keeps
+            # "no sample in window -> omit the queue", matching the cached path
+            queue_utilization_dic, full_time_util = _summarize_cold_utilization(
+                all_time_based_util, all_queue_avg)
+
+            if cached_full_util is not None:
+                for queue in full_time_util:
+                    if queue not in cached_full_util:
+                        cached_full_util[queue] = {'is_deleted': full_time_util[queue]['is_deleted']}
+
+                        for res in ['slot', 'cpu', 'mem']:
+                            cached_full_util[queue][res] = {}
+
+                    for res in ['slot', 'cpu', 'mem']:
+                        cached_full_util[queue][res].update(full_time_util[queue][res])
+
+                full_time_util = cached_full_util
+
+            if cached_full_util is not None:
+                cached_interval_list = _merge_intervals(cached_interval_list, original_begin_second, original_end_second)
+            else:
+                cached_interval_list = [(original_begin_second, original_end_second)]
+
+            self.utilization_cache[cache_base_key] = (full_time_util, current_time, cached_interval_list)
+
             time.sleep(0.01)
             my_show_message.terminate()
             my_show_message.wait(3000)
-            my_show_message = ShowMessage('Info', f'Calculating utilization for cluster {cluster} ...', persistent=True)
-            my_show_message.start()
-            QApplication.processEvents()
 
-            if self.enable_utilization_detail:
-                df_cluster['time_key'] = df_cluster['sample_second'].apply(lambda x: time.strftime('%Y%m%d_%H%M%S', time.localtime(x)))
-                df_cluster['ts'] = df_cluster['sample_second']
-            else:
-                df_cluster['ts'] = pd.to_datetime(df_cluster['sample_date'], format='%Y%m%d').astype(np.int64) // 10**9 + 12 * 3600
-                df_cluster['time_key'] = df_cluster['sample_date']
+            if not queue_utilization_dic:
+                common.bprint('No utilization data found for selected clusters and queues.', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
+                return None
 
-            for slice_idx, (slice_start, slice_end, mapping) in enumerate(mapping_matrix):
-                if slice_end - slice_start <= 0:
-                    continue
-
-                mask = (df_cluster['ts'] >= slice_start) & (df_cluster['ts'] <= slice_end)
-                df_slice = df_cluster[mask].copy()
-
-                if df_slice.empty:
-                    continue
-
-                for queue in cluster_process_queues:
-                    if queue not in mapping:
-                        continue
-
-                    full_queue_name = queue_full_name_map.get((cluster, queue), f"{cluster}-{queue}")
-
-                    if full_queue_name not in all_time_based_util:
-                        all_time_based_util[full_queue_name] = {'slot': {}, 'cpu': {}, 'mem': {}}
-                        all_queue_avg[full_queue_name] = {'is_deleted': queue not in current_queue_list}
-
-                    queue_hosts = mapping[queue]
-                    df_queue = df_slice[df_slice['host'].isin(queue_hosts)]
-
-                    if df_queue.empty:
-                        continue
-
-                    for res in ['slot', 'cpu', 'mem']:
-                        grouped = df_queue.groupby('time_key')[res].mean().round(1)
-
-                        for time_key, avg_val in grouped.items():
-                            if not self.enable_utilization_detail:
-                                all_time_based_util[full_queue_name][res][time_key] = avg_val
-                            else:
-                                if time_key not in all_time_based_util[full_queue_name][res]:
-                                    all_time_based_util[full_queue_name][res][time_key] = []
-
-                                all_time_based_util[full_queue_name][res][time_key].append(avg_val)
-
-                # Handle the current cluster's ALL queue data and merge it into
-                # the global ALL
-                if 'ALL' not in all_time_based_util:
-                    all_time_based_util['ALL'] = {'slot': {}, 'cpu': {}, 'mem': {}}
-                    all_queue_avg['ALL'] = {'is_deleted': False}
-
-                all_slice_hosts = set()
-
-                for queue in cluster_process_queues:
-                    if queue in mapping:
-                        all_slice_hosts.update(mapping[queue])
-
-                df_all_queue = df_slice[df_slice['host'].isin(all_slice_hosts)]
-
-                if not df_all_queue.empty:
-                    for res in ['slot', 'cpu', 'mem']:
-                        grouped = df_all_queue.groupby('time_key')[res].mean().round(1)
-
-                        for time_key, avg_val in grouped.items():
-                            if time_key not in all_time_based_util['ALL'][res]:
-                                all_time_based_util['ALL'][res][time_key] = []
-
-                            all_time_based_util['ALL'][res][time_key].append(avg_val)
-
-        queue_utilization_dic = copy.deepcopy(all_queue_avg)
-        full_time_util = {}
-
-        # Handle multi-value averaging in detail mode
-        for queue in all_time_based_util:
-            full_time_util[queue] = {'is_deleted': queue_utilization_dic[queue]['is_deleted']}
-
-            for res in ['slot', 'cpu', 'mem']:
-                res_data = all_time_based_util[queue][res]
-                avg_vals = {}
-                all_vals = []
-
-                for time_key, vals in res_data.items():
-                    if isinstance(vals, list):
-                        avg_val = round(sum(vals) / len(vals), 1)
-                    else:
-                        avg_val = vals
-
-                    avg_vals[time_key] = avg_val
-                    all_vals.append(avg_val)
-
-                full_time_util[queue][res] = avg_vals
-
-                if all_vals:
-                    queue_utilization_dic[queue][res] = round(sum(all_vals) / len(all_vals), 1)
-                else:
-                    queue_utilization_dic[queue][res] = 0.0
-
-        if cached_full_util is not None:
-            for queue in full_time_util:
-                if queue not in cached_full_util:
-                    cached_full_util[queue] = {'is_deleted': full_time_util[queue]['is_deleted']}
-
-                    for res in ['slot', 'cpu', 'mem']:
-                        cached_full_util[queue][res] = {}
-
-                for res in ['slot', 'cpu', 'mem']:
-                    cached_full_util[queue][res].update(full_time_util[queue][res])
-
-            full_time_util = cached_full_util
-
-        cache_begin = min(original_begin_second, cached_begin) if cached_full_util is not None else original_begin_second
-        cache_end = max(original_end_second, cached_end) if cached_full_util is not None else original_end_second
-        self.utilization_cache[cache_base_key] = (full_time_util, current_time, cache_begin, cache_end)
-
-        time.sleep(0.01)
-        my_show_message.terminate()
-        my_show_message.wait(3000)
-
-        if not queue_utilization_dic:
-            common.bprint('No utilization data found for selected clusters and queues.', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
-            return None
-
-        return queue_utilization_dic, full_time_util, original_begin_second, original_end_second
+            return queue_utilization_dic, full_time_util, original_begin_second, original_end_second
+        finally:
+            my_show_message.terminate()
+            my_show_message.wait(3000)
 
     def gen_utilization_tab_table(self, queue_utilization_dic=None):
         """
@@ -5752,7 +6476,7 @@ Made with ❤️  by liyanqing.1987
             # Remove (deleted) suffix if exists
             queue = re.sub(r'\s*\(deleted\)$', '', queue)
 
-            if item.column() == 0:
+            if item.column() == 0:  # the leading dimension column (Queue/Group)
                 # The active dimension decides whether to drill into queue or
                 # group
                 group_active = self._utilization_tab_group_active()
@@ -5989,74 +6713,3 @@ Made with ❤️  by liyanqing.1987
 # ============================================================================
 # Export table (end)
 # ============================================================================
-
-
-class CheckIssueReason(QThread):
-    """
-    Start tool check_issue_reason to debug issue job.
-    """
-    def __init__(self, job='', issue='PEND'):
-        super(CheckIssueReason, self).__init__()
-        self.job = job
-        self.issue = issue
-        self._proc = None
-        self._proc_ready = threading.Event()
-
-    def run(self):
-        command = [str(os.environ['LSFMONITOR_INSTALL_PATH']) + '/tools/check_issue_reason', '-i', str(self.issue)]
-
-        if self.job:
-            common.bprint(f'Getting job {self.issue.lower()} reason for "{self.job}" ...', date_format='%Y-%m-%d %H:%M:%S')
-            command += ['-j', str(self.job)]
-
-        try:
-            self._proc = subprocess.Popen(command)
-        except Exception as error:
-            common.bprint(f'Failed on starting check_issue_reason: {error}', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
-            self._proc_ready.set()
-
-            return
-
-        self._proc_ready.set()
-        self._proc.wait()
-
-    def stop(self):
-        """Kill the child tool window and wait for run() to return."""
-
-        if self._proc is None:
-            self._proc_ready.wait(timeout=2.0)
-
-        if self._proc is not None:
-            try:
-                self._proc.terminate()
-            except Exception:
-                pass
-
-            try:
-                self._proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-
-        self.wait(3000)
-
-
-#################
-# Main Function #
-#################
-def main():
-    """Entry point: forward to the unified MainWindow (defaults to LSF panel).
-
-    bmonitor keeps its own -j/-u/-f/-t/-d args (same names as the unified
-    entry), so we delegate directly to gui.main_window.main() which focuses the
-    LSF outer tab by default.
-    """
-    from gui import main_window
-
-    main_window.main()
-
-
-if __name__ == "__main__":
-    main()

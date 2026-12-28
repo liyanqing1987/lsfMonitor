@@ -58,6 +58,7 @@ class MemoryPredictServer(Resource):
         # numpy ndarray / numpy scalar -> python 原生标量，否则 json 无法序列化
         if hasattr(predict_memory, 'tolist'):
             predict_memory = predict_memory.tolist()
+
             if isinstance(predict_memory, list):
                 predict_memory = predict_memory[0] if predict_memory else None
 
@@ -65,5 +66,6 @@ class MemoryPredictServer(Resource):
 
 
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 64 * 1024
 api = Api(app)
 api.add_resource(MemoryPredictServer, "/memPrediction")

@@ -14,9 +14,10 @@ import time
 import copy
 import shlex
 import datetime
+import tempfile
 import threading
 
-from PyQt5.QtWidgets import QWidget, QAction, QFrame, QGridLayout, QSplitter, QTableWidget, QTableWidgetItem, QPushButton, QLabel, QLineEdit, QDateEdit, QFileDialog, QApplication
+from PyQt5.QtWidgets import QWidget, QAction, QFrame, QGridLayout, QSplitter, QTableWidget, QTableWidgetItem, QPushButton, QLabel, QLineEdit, QDateEdit, QFileDialog, QApplication, QMessageBox
 from PyQt5.QtGui import QIcon, QBrush, QColor, QFont
 from PyQt5.QtCore import Qt, QThread, QDate, pyqtSignal
 
@@ -32,29 +33,54 @@ from common import common_config
 from common import common_db_path
 from common import common_pyqt5
 from common import common_license
+from common import common_lsf
 from common import common_sqlite3
 from gui.panel_base import PanelBase
 from gui.theme import STATUS_EXIT, STATUS_DONE
 from gui import theme
+from gui.loading_card import LoadingOverlay
 
 # Shared loading-prompt QThread (tracked subprocess + safe terminate())
 ShowMessage = common_pyqt5.ShowMessage
 
 # License config loaded via the unified loader into sys.modules['config_license'];
 # bound to the local name `config` used throughout this file
-config = common_config.load_config('license')
+config = common_config.load_config_required('license')
+
+# License data cache TTL, seconds. Defaults to 300; a config_license.py
+# 'fresh_interval' overrides it, and 0 disables the cache. Keeping the default
+# here (not only in the config template) is what makes the "300 seconds"
+# documented in the manual and README true for installs without that key.
+LICENSE_FRESH_INTERVAL = int(getattr(config, 'fresh_interval', 300))
 
 from gui.version import USER
 
 os.environ['PYTHONUNBUFFERED'] = '1'
 
-# Set XDG_RUNTIME_DIR to avoid Qt/X11 runtime warnings
-if 'XDG_RUNTIME_DIR' not in os.environ:
-    os.environ['XDG_RUNTIME_DIR'] = '/tmp/runtime-' + str(USER)
 
-    if not os.path.exists(os.environ['XDG_RUNTIME_DIR']):
-        os.makedirs(os.environ['XDG_RUNTIME_DIR'])
-        os.chmod(os.environ['XDG_RUNTIME_DIR'], 0o1777)
+def _prepare_runtime_dir():
+    """Set XDG_RUNTIME_DIR to a private (0700) dir, or a temp fallback.
+
+    The directory name carries the user, so it is written by one user only and
+    must not be world-writable. /tmp is shared: another user can pre-create the
+    predictable path, so fall back to mkdtemp when it cannot be secured.
+    """
+    if 'XDG_RUNTIME_DIR' in os.environ:
+        return
+
+    runtime_dir = '/tmp/runtime-' + str(USER)
+
+    try:
+        os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+        os.chmod(runtime_dir, 0o700)
+    except (PermissionError, FileExistsError, NotADirectoryError):
+        runtime_dir = tempfile.mkdtemp(prefix=f'runtime-{os.getuid()}-')
+
+    os.environ['XDG_RUNTIME_DIR'] = runtime_dir
+
+
+# Set XDG_RUNTIME_DIR to avoid Qt/X11 runtime warnings
+_prepare_runtime_dir()
 
 
 class LicensePanel(PanelBase):
@@ -71,11 +97,33 @@ class LicensePanel(PanelBase):
         self.specified_tab = getattr(args, 'tab', 'FEATURE') if args else 'FEATURE'
         self.dark_mode = getattr(args, 'dark_mode', False) if args else False
 
-        # Get administrator list, check admin permission
+        # Reload config_license with the cluster override. LsfPanel runs first
+        # and publishes context.cluster; rebind the module-level name because
+        # the reloaded config is a new module object
+        global config
+        self.cluster = getattr(context, 'cluster', '') or ''
+
+        if self.cluster:
+            try:
+                reloaded_config = common_config.reload_config_for_cluster(self.cluster, 'license')
+
+                if reloaded_config is not None:
+                    config = reloaded_config
+            except Exception as error:
+                common.bprint(f'Failed to reload cluster license config for "{self.cluster}": {error}', level='Warning')
+
+        # Get administrator list, check admin permission.
+        # license_administrators (license-panel admins) — distinct from the
+        # platform-wide administrators in config.py. Fall back to the legacy
+        # `administrators` key: install.py never rewrites an existing
+        # config_license.py, so upgraded deployments still carry the old name.
         common.bprint('Check admin permission', date_format='%Y-%m-%d %H:%M:%S')
 
-        if hasattr(config, 'administrators') and config.administrators:
-            self.administrator_list = config.administrators.split()
+        admin_cfg = (getattr(config, 'license_administrators', '')
+                     or getattr(config, 'administrators', ''))
+
+        if admin_cfg:
+            self.administrator_list = admin_cfg.split()
 
             if ('all' not in self.administrator_list) and ('ALL' not in self.administrator_list) and (USER not in self.administrator_list):
                 common.bprint('You are not administrator, certain functions is prohibited!', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
@@ -122,8 +170,7 @@ class LicensePanel(PanelBase):
         if self._license_load_thread is not None:
             return
 
-        # Refresh control: skip if already fresh within fresh_interval, but only
-        # when we already have data. First load always runs
+        # Skip when the cache is still fresh; the first load always runs
         if self.license_dic and (not self._license_data_stale()):
             self._on_license_loaded(self.license_dic)
 
@@ -139,8 +186,26 @@ class LicensePanel(PanelBase):
         # clear it only after the thread has fully finished
         self._license_load_thread = thread
         thread.loaded.connect(self._on_license_loaded)
+        thread.failed.connect(self._on_license_load_failed)
         thread.finished.connect(self._on_license_thread_finished)
         thread.start()
+
+    def _on_license_load_failed(self, error):
+        """Hide the loading overlay and report a failed background fetch.
+
+        This fires only when the fetch raises an uncaught exception inside the
+        loader thread. lmstat errors/timeouts do NOT raise: run_command returns
+        an error code and get_license_info yields an empty dict, so those cases
+        arrive via the loaded signal (with its own Warning log) instead. This
+        dialog therefore covers internal failures only, not a DOWN server.
+        """
+        if hasattr(self, '_license_loading_label') and self._license_loading_label is not None:
+            self._license_loading_label.hide()
+
+        common.bprint(f'Failed to load license info: {error}',
+                      date_format='%Y-%m-%d %H:%M:%S', level='Error')
+        QMessageBox.warning(self, 'lsfMonitor Warning',
+                            f'Failed to load license info:\n{error}')
 
     def _on_license_thread_finished(self):
         """Clear the thread reference once QThread has fully finished.
@@ -154,20 +219,19 @@ class LicensePanel(PanelBase):
         self._license_load_thread = None
 
     def _license_data_stale(self):
-        """Return True if the cached license_dic is older than fresh_interval."""
-        if hasattr(config, 'fresh_interval') and config.fresh_interval:
-            return (int(time.time()) - self.license_dic_second) > int(config.fresh_interval)
+        """Return True if the cached license_dic is older than LICENSE_FRESH_INTERVAL."""
+        if LICENSE_FRESH_INTERVAL <= 0:
+            return True
 
-        return True
+        return (int(time.time()) - self.license_dic_second) > LICENSE_FRESH_INTERVAL
 
     def _show_loading_overlay(self):
         """Size and reveal the loading overlay across the panel."""
         self._resize_loading_overlay()
-        self._license_loading_label.raise_()
         self._license_loading_label.show()
 
     def _resize_loading_overlay(self):
-        self._license_loading_label.setGeometry(0, 0, self.width(), self.height())
+        self._license_loading_label.resize_to_parent()
 
     def resizeEvent(self, event):
         """Keep the loading overlay centered when the panel is resized."""
@@ -333,13 +397,12 @@ class LicensePanel(PanelBase):
         prompt); get_license_dic then stays silent so the two prompts don't
         flash in sequence with a gap of unresponsive UI in between.
         """
-        # Not update license_dic repeatedly in config.fresh_interval seconds
+        # Not update license_dic repeatedly within LICENSE_FRESH_INTERVAL
         current_second = int(time.time())
 
         if not force:
-            if hasattr(config, 'fresh_interval') and config.fresh_interval:
-                if current_second - self.license_dic_second <= int(config.fresh_interval):
-                    return
+            if self.license_dic and LICENSE_FRESH_INTERVAL > 0 and current_second - self.license_dic_second <= LICENSE_FRESH_INTERVAL:
+                return
 
         self.license_dic_second = current_second
 
@@ -352,40 +415,32 @@ class LicensePanel(PanelBase):
             my_show_message = ShowMessage('Info', 'Loading license info, please wait a moment ...', persistent=True)
             my_show_message.start()
 
-        LM_LICENSE_FILE_file = str(_LSFMONITOR_INSTALL_PATH) + '/config/license/LM_LICENSE_FILE'
+        try:
 
-        if os.path.exists(LM_LICENSE_FILE_file) and (('all' in self.administrator_list) or ('ALL' in self.administrator_list) or (USER in self.administrator_list)):
-            # Collect non-empty/non-comment lines first; only override the
-            # LM_LICENSE_FILE environment variable when the platform file
-            # actually yields servers. An empty (comment-only) file must fall
-            # back to the shell's LM_LICENSE_FILE instead of clobbering it
-            parsed_servers = []
+            is_admin = ('all' in self.administrator_list) or ('ALL' in self.administrator_list) or (USER in self.administrator_list)
 
-            with open(LM_LICENSE_FILE_file, 'r') as LLF:
-                for line in LLF.readlines():
-                    line = line.strip()
+            if is_admin:
+                # Cluster-specific file wins; an empty one falls back to the base
+                # file, and an empty base leaves the shell env untouched
+                common_license.apply_license_file(_LSFMONITOR_INSTALL_PATH, self.cluster)
 
-                    if (not re.match(r'^\s*$', line)) and (not re.match(r'^\s*#.*$', line)):
-                        parsed_servers.append(line)
+            if not hasattr(config, 'lmstat_path'):
+                config.lmstat_path = ''
+            elif config.lmstat_path and not os.path.exists(config.lmstat_path):
+                common.bprint('"' + str(config.lmstat_path) + '": no such lmstat file!', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
+                config.lmstat_path = ''
 
-            if parsed_servers:
-                os.environ['LM_LICENSE_FILE'] = ':'.join(parsed_servers)
+            if not hasattr(config, 'lmstat_bsub_command'):
+                config.lmstat_bsub_command = ''
 
-        if not hasattr(config, 'lmstat_path'):
-            config.lmstat_path = ''
-        elif config.lmstat_path and not os.path.exists(config.lmstat_path):
-            common.bprint('"' + str(config.lmstat_path) + '": no such lmstat file!', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
-            config.lmstat_path = ''
+            my_get_license_info = common_license.GetLicenseInfo(lmstat_path=config.lmstat_path, bsub_command=config.lmstat_bsub_command)
+            self.license_dic = my_get_license_info.get_license_info()
 
-        if not hasattr(config, 'lmstat_bsub_command'):
-            config.lmstat_bsub_command = ''
+            # Print loading license information message with GUI. (END)
 
-        my_get_license_info = common_license.GetLicenseInfo(lmstat_path=config.lmstat_path, bsub_command=config.lmstat_bsub_command)
-        self.license_dic = my_get_license_info.get_license_info()
-
-        # Print loading license information message with GUI. (END)
-        if my_show_message is not None:
-            my_show_message.terminate()
+        finally:
+            if my_show_message is not None:
+                my_show_message.terminate()
 
         if not self.license_dic:
             common.bprint('Not find any valid license information.', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
@@ -505,11 +560,8 @@ class LicensePanel(PanelBase):
 
         # Loading overlay shown across the whole panel while the background
         # lmstat fetch is running. Hidden in _on_license_loaded()
-        self._license_loading_label = QLabel('Loading license info, please wait ...', self)
-        self._license_loading_label.setAlignment(Qt.AlignCenter)
-        self._license_loading_label.setStyleSheet(
-            'QLabel { background-color: rgba(245, 245, 245, 220); color: #555; font-size: 15px; }'
-        )
+        self._license_loading_label = LoadingOverlay(
+            self, '正在加载 License 数据', '正在读取 lmstat 授权信息，请稍候…')
         self._license_loading_label.hide()
 
     def switch_tab(self, specified_tab):
@@ -694,7 +746,7 @@ class LicensePanel(PanelBase):
                 item.setText(license_server)
 
                 if license_dic[license_server]['license_server_status'] != 'UP':
-                    item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                    item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
                 self.server_tab_table.setItem(row, column, item)
 
@@ -704,7 +756,7 @@ class LicensePanel(PanelBase):
                 item.setText(license_dic[license_server]['license_server_status'])
 
                 if license_dic[license_server]['license_server_status'] != 'UP':
-                    item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                    item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
                 self.server_tab_table.setItem(row, column, item)
 
@@ -714,7 +766,7 @@ class LicensePanel(PanelBase):
                 item.setText(license_dic[license_server]['license_server_version'])
 
                 if license_dic[license_server]['license_server_status'] != 'UP':
-                    item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                    item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
                 self.server_tab_table.setItem(row, column, item)
 
@@ -724,7 +776,7 @@ class LicensePanel(PanelBase):
                 item.setText(vendor_daemon)
 
                 if (license_dic[license_server]['license_server_status'] != 'UP') or (license_dic[license_server]['vendor_daemon'][vendor_daemon]['vendor_daemon_status'] != 'UP'):
-                    item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                    item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
                 self.server_tab_table.setItem(row, column, item)
 
@@ -734,7 +786,7 @@ class LicensePanel(PanelBase):
                 item.setText(license_dic[license_server]['vendor_daemon'][vendor_daemon]['vendor_daemon_status'])
 
                 if (license_dic[license_server]['license_server_status'] != 'UP') or (license_dic[license_server]['vendor_daemon'][vendor_daemon]['vendor_daemon_status'] != 'UP'):
-                    item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                    item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
                 self.server_tab_table.setItem(row, column, item)
 
@@ -744,7 +796,7 @@ class LicensePanel(PanelBase):
                 item.setText(license_dic[license_server]['vendor_daemon'][vendor_daemon]['vendor_daemon_version'])
 
                 if (license_dic[license_server]['license_server_status'] != 'UP') or (license_dic[license_server]['vendor_daemon'][vendor_daemon]['vendor_daemon_status'] != 'UP'):
-                    item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                    item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
                 self.server_tab_table.setItem(row, column, item)
 
@@ -754,7 +806,7 @@ class LicensePanel(PanelBase):
                 item.setText(license_dic[license_server]['license_files'])
 
                 if license_dic[license_server]['license_server_status'] != 'UP':
-                    item.setBackground(QBrush(QColor(STATUS_EXIT)))
+                    item.setForeground(QBrush(QColor(STATUS_EXIT)))
 
                 self.server_tab_table.setItem(row, column, item)
 
@@ -897,52 +949,68 @@ class LicensePanel(PanelBase):
         my_show_message = ShowMessage('Info', 'Loading feature info, please wait a moment ...', persistent=True)
         my_show_message.start()
 
-        # Let the message window render before blocking the GUI thread
-        QApplication.processEvents()
-        time.sleep(0.2)
-        QApplication.processEvents()
+        try:
 
-        if get_license_info:
-            self.get_license_dic(show_message=False)
+            # Let the message window render before blocking the GUI thread
+            QApplication.processEvents()
+            time.sleep(0.2)
+            QApplication.processEvents()
 
-        if self.license_dic:
-            # show_combo is now a QComboCheckBox; selectedItems() returns a dict
-            # {text: text}. If ALL is selected (or nothing selected), show all
-            show_mode_items = list(self.feature_tab_show_combo.selectedItems().values())
-            # Multi-select: pass the full list down (OR semantics), matching the
-            # EXPIRES tab; 'ALL' / empty means no filtering
-            show_mode = ['ALL'] if ('ALL' in show_mode_items or not show_mode_items) else show_mode_items
-            selected_license_server_dic = self.feature_tab_server_combo.selectedItems()
-            selected_license_server_list = list(selected_license_server_dic.values())
-            selected_vendor_daemon_dic = self.feature_tab_vendor_combo.selectedItems()
-            selected_vendor_daemon_list = list(selected_vendor_daemon_dic.values())
-            specified_license_feature_list = self.feature_tab_feature_line.text().strip().split()
-            my_filter_license = common_license.FilterLicenseDic()
-            filtered_license_dic = my_filter_license.run(license_dic=self.license_dic, server_list=selected_license_server_list, vendor_list=selected_vendor_daemon_list, feature_list=specified_license_feature_list, show_mode=show_mode)
+            if get_license_info:
+                self.get_license_dic(show_message=False)
 
-            # Update self.feature_tab_table
-            self.gen_feature_tab_table(filtered_license_dic)
+            self.gen_feature_tab_table({})
 
-        my_show_message.terminate()
+            if self.license_dic:
+                # show_combo is now a QComboCheckBox; selectedItems() returns a dict
+                # {text: text}. If ALL is selected (or nothing selected), show all
+                show_mode_items = list(self.feature_tab_show_combo.selectedItems().values())
+                # Multi-select: pass the full list down (OR semantics), matching the
+                # EXPIRES tab; 'ALL' / empty means no filtering
+                show_mode = ['ALL'] if ('ALL' in show_mode_items or not show_mode_items) else show_mode_items
+                selected_license_server_dic = self.feature_tab_server_combo.selectedItems()
+                selected_license_server_list = list(selected_license_server_dic.values())
+                selected_vendor_daemon_dic = self.feature_tab_vendor_combo.selectedItems()
+                selected_vendor_daemon_list = list(selected_vendor_daemon_dic.values())
+                specified_license_feature_list = self.feature_tab_feature_line.text().strip().split()
+                my_filter_license = common_license.FilterLicenseDic()
+                filtered_license_dic = my_filter_license.run(license_dic=self.license_dic, server_list=selected_license_server_list, vendor_list=selected_vendor_daemon_list, feature_list=specified_license_feature_list, show_mode=show_mode)
+
+                # Update self.feature_tab_table
+                self.gen_feature_tab_table(filtered_license_dic)
+
+        finally:
+            my_show_message.terminate()
+
+    def _feature_cell_text(self, row, column):
+        """Return a table cell's text, or '' when the cell does not exist.
+
+        QTableWidget.item() returns None for a missing cell (e.g. mid-rebuild,
+        or a future column left unfilled); calling .text() on that would raise
+        inside a Qt slot, where the traceback is only printed to stderr.
+        """
+        cell = self.feature_tab_table.item(row, column)
+
+        return cell.text().strip() if cell is not None else ''
 
     def feature_tab_table_check_click(self, item=None):
         if item is not None:
             if item.column() == 4:
-                in_use_num = self.feature_tab_table.item(item.row(), item.column()).text().strip()
+                in_use_num = self._feature_cell_text(item.row(), item.column())
 
                 if in_use_num != '0':
                     # Reset self.usage_tab_server_combo on USAGE tab
-                    current_license_server = self.feature_tab_table.item(item.row(), 0).text().strip()
+                    current_license_server = self._feature_cell_text(item.row(), 0)
                     self.set_usage_tab_server_combo()
                     self.set_checkbox_combo_item_state(self.usage_tab_server_combo, current_license_server, state=True)
 
                     # Reset self.usage_tab_vendor_combo on USAGE tab
-                    current_vendor_daemon = self.feature_tab_table.item(item.row(), 1).text().strip()
+                    current_vendor_daemon = self._feature_cell_text(item.row(), 1)
                     self.set_usage_tab_vendor_combo()
                     self.set_checkbox_combo_item_state(self.usage_tab_vendor_combo, current_vendor_daemon, state=True)
 
                     # Reset self.usage_tab_feature_line on USAGE tab
-                    current_feature = self.feature_tab_table.item(item.row(), 2).text().strip()
+                    current_feature = self._feature_cell_text(item.row(), 2)
                     self.usage_tab_feature_line.setText(current_feature)
 
                     # Clear self.usage_tab_user_line on USAGE tab
@@ -1166,35 +1234,40 @@ class LicensePanel(PanelBase):
         my_show_message = ShowMessage('Info', 'Loading expires info, please wait a moment ...', persistent=True)
         my_show_message.start()
 
-        # Let the message window render before blocking the GUI thread
-        QApplication.processEvents()
-        time.sleep(0.2)
-        QApplication.processEvents()
+        try:
 
-        if get_license_info:
-            self.get_license_dic(show_message=False)
+            # Let the message window render before blocking the GUI thread
+            QApplication.processEvents()
+            time.sleep(0.2)
+            QApplication.processEvents()
 
-        if self.license_dic:
-            selected_show_items = list(self.expires_tab_show_combo.selectedItems().values())
-            # Multi-select: pass the full list down so e.g. Expired + Nearly_Expired
-            # both apply (OR). 'ALL' / empty means no filtering
-            selected_show_mode = ['ALL'] if (('ALL' in selected_show_items) or (not selected_show_items)) else selected_show_items
-            selected_license_server_dic = self.expires_tab_server_combo.selectedItems()
-            selected_license_server_list = list(selected_license_server_dic.values())
-            selected_vendor_daemon_dic = self.expires_tab_vendor_combo.selectedItems()
-            selected_vendor_daemon_list = list(selected_vendor_daemon_dic.values())
-            specified_license_feature_list = self.expires_tab_feature_line.text().strip().split()
-            my_filter_license = common_license.FilterLicenseDic()
-            filtered_license_dic = my_filter_license.run(license_dic=self.license_dic, server_list=selected_license_server_list, vendor_list=selected_vendor_daemon_list, feature_list=specified_license_feature_list, show_mode=selected_show_mode)
+            if get_license_info:
+                self.get_license_dic(show_message=False)
 
-            if (not filtered_license_dic) and specified_license_feature_list:
-                common.bprint('Searching expires info from license file ...', date_format='%Y-%m-%d %H:%M:%S')
-                filtered_license_dic = self.search_expire_info_from_license_file(selected_show_mode, selected_license_server_list, selected_vendor_daemon_list, specified_license_feature_list)
+            self.gen_expires_tab_table({})
 
-            # Update self.expires_tab_table
-            self.gen_expires_tab_table(filtered_license_dic)
+            if self.license_dic:
+                selected_show_items = list(self.expires_tab_show_combo.selectedItems().values())
+                # Multi-select: pass the full list down so e.g. Expired + Nearly_Expired
+                # both apply (OR). 'ALL' / empty means no filtering
+                selected_show_mode = ['ALL'] if (('ALL' in selected_show_items) or (not selected_show_items)) else selected_show_items
+                selected_license_server_dic = self.expires_tab_server_combo.selectedItems()
+                selected_license_server_list = list(selected_license_server_dic.values())
+                selected_vendor_daemon_dic = self.expires_tab_vendor_combo.selectedItems()
+                selected_vendor_daemon_list = list(selected_vendor_daemon_dic.values())
+                specified_license_feature_list = self.expires_tab_feature_line.text().strip().split()
+                my_filter_license = common_license.FilterLicenseDic()
+                filtered_license_dic = my_filter_license.run(license_dic=self.license_dic, server_list=selected_license_server_list, vendor_list=selected_vendor_daemon_list, feature_list=specified_license_feature_list, show_mode=selected_show_mode)
 
-        my_show_message.terminate()
+                if (not filtered_license_dic) and specified_license_feature_list:
+                    common.bprint('Searching expires info from license file ...', date_format='%Y-%m-%d %H:%M:%S')
+                    filtered_license_dic = self.search_expire_info_from_license_file(selected_show_mode, selected_license_server_list, selected_vendor_daemon_list, specified_license_feature_list)
+
+                # Update self.expires_tab_table
+                self.gen_expires_tab_table(filtered_license_dic)
+
+        finally:
+            my_show_message.terminate()
 
     def search_expire_info_from_license_file(self, selected_show_mode, selected_license_server_list, selected_vendor_daemon_list, specified_license_feature_list):
         """
@@ -1215,7 +1288,7 @@ class LicensePanel(PanelBase):
 
                                 if os.path.exists(license_file):
                                     (return_code, stdout, stderr) = common.run_command(grep_command)
-                                    stdout_list = str(stdout, 'utf-8').split('\n')
+                                    stdout_list = common_lsf.decode_output(stdout).split('\n')
                                 else:
                                     host_name = license_server.split('@')[1] if '@' in license_server else license_server
                                     stdout_list = common.ssh_client(host_name=host_name, command=grep_command, timeout=1)
@@ -1525,34 +1598,39 @@ class LicensePanel(PanelBase):
         my_show_message = ShowMessage('Info', 'Loading usage info, please wait a moment ...', persistent=True)
         my_show_message.start()
 
-        # Let the ShowMessage subprocess (tools/message.py) start and render
-        # before we block the GUI thread with lmstat. Without this, the GUI
-        # thread blocks immediately on get_license_dic and the message window
-        # never appears (it flashes and vanishes)
-        QApplication.processEvents()
-        time.sleep(0.2)
-        QApplication.processEvents()
+        try:
 
-        if get_license_info:
-            self.get_license_dic(show_message=False)
+            # Let the ShowMessage subprocess (tools/message.py) start and render
+            # before we block the GUI thread with lmstat. Without this, the GUI
+            # thread blocks immediately on get_license_dic and the message window
+            # never appears (it flashes and vanishes)
+            QApplication.processEvents()
+            time.sleep(0.2)
+            QApplication.processEvents()
 
-        if self.license_dic:
-            show_mode = 'IN_USE'
-            selected_license_server_dic = self.usage_tab_server_combo.selectedItems()
-            selected_license_server_list = list(selected_license_server_dic.values())
-            selected_vendor_daemon_dic = self.usage_tab_vendor_combo.selectedItems()
-            selected_vendor_daemon_list = list(selected_vendor_daemon_dic.values())
-            specified_license_feature_list = self.usage_tab_feature_line.text().strip().split()
-            selected_submit_host_list = list(self.usage_tab_submit_host_combo.selectedItems().values())
-            selected_execute_host_list = list(self.usage_tab_execute_host_combo.selectedItems().values())
-            specified_user_list = self.usage_tab_user_line.text().strip().split()
-            filter_license_dic = common_license.FilterLicenseDic()
-            filtered_license_dic = filter_license_dic.run(license_dic=self.license_dic, server_list=selected_license_server_list, vendor_list=selected_vendor_daemon_list, feature_list=specified_license_feature_list, submit_host_list=selected_submit_host_list, execute_host_list=selected_execute_host_list, user_list=specified_user_list, show_mode=show_mode)
+            if get_license_info:
+                self.get_license_dic(show_message=False)
 
-            # Update self.usage_tab_table
-            self.gen_usage_tab_table(license_dic=filtered_license_dic)
+            self.gen_usage_tab_table({})
 
-        my_show_message.terminate()
+            if self.license_dic:
+                show_mode = 'IN_USE'
+                selected_license_server_dic = self.usage_tab_server_combo.selectedItems()
+                selected_license_server_list = list(selected_license_server_dic.values())
+                selected_vendor_daemon_dic = self.usage_tab_vendor_combo.selectedItems()
+                selected_vendor_daemon_list = list(selected_vendor_daemon_dic.values())
+                specified_license_feature_list = self.usage_tab_feature_line.text().strip().split()
+                selected_submit_host_list = list(self.usage_tab_submit_host_combo.selectedItems().values())
+                selected_execute_host_list = list(self.usage_tab_execute_host_combo.selectedItems().values())
+                specified_user_list = self.usage_tab_user_line.text().strip().split()
+                filter_license_dic = common_license.FilterLicenseDic()
+                filtered_license_dic = filter_license_dic.run(license_dic=self.license_dic, server_list=selected_license_server_list, vendor_list=selected_vendor_daemon_list, feature_list=specified_license_feature_list, submit_host_list=selected_submit_host_list, execute_host_list=selected_execute_host_list, user_list=specified_user_list, show_mode=show_mode)
+
+                # Update self.usage_tab_table
+                self.gen_usage_tab_table(license_dic=filtered_license_dic)
+
+        finally:
+            my_show_message.terminate()
 
     def gen_usage_tab_table(self, license_dic):
         # Get license usage num
@@ -1641,7 +1719,7 @@ class LicensePanel(PanelBase):
 
                         # For Start_Time
                         item = QTableWidgetItem()
-                        start_time = common_license.switch_start_time(usage_dic['start_time'], format='%Y-%m-%d %H:%M')
+                        start_time = str(common_license.switch_start_time(usage_dic['start_time'], format='%Y-%m-%d %H:%M'))
                         item.setText(start_time)
 
                         if common_license.check_long_runtime(usage_dic['start_time']):
@@ -1817,12 +1895,14 @@ class LicensePanel(PanelBase):
         time.sleep(0.2)
         QApplication.processEvents()
 
-        curve_dic = self.get_curve_info()
+        try:
+            curve_dic = self.get_curve_info()
 
-        self.gen_curve_tab_table(curve_dic)
-        self.update_curve_tab_frame1(curve_dic)
-
-        my_show_message.terminate()
+            self.gen_curve_tab_table(curve_dic)
+            self.update_curve_tab_frame1(curve_dic)
+        finally:
+            my_show_message.terminate()
+            my_show_message.wait(3000)
 
     def update_db_info(self):
         """
@@ -1832,7 +1912,7 @@ class LicensePanel(PanelBase):
         self.db_dic = {}
 
         # resolve_db_path: config_license.db_path if set, else config.py db_path/license
-        resolved_db_path = common_db_path.resolve_db_path(config, 'license')
+        resolved_db_path = common_db_path.resolve_db_path(config, 'license', self.cluster)
 
         if os.path.exists(resolved_db_path):
             license_server_db_path = str(resolved_db_path) + '/license_server'
@@ -1867,6 +1947,30 @@ class LicensePanel(PanelBase):
 
                                 if os.path.exists(utilization_db_path):
                                     self.db_dic[license_server][vendor_daemon].setdefault('utilization', utilization_db_path)
+
+    @staticmethod
+    def summarize_curve(curve_dic):
+        """Compute each feature's summary after every server was merged.
+
+        Doing this inside the server loop left only the last server's values.
+        """
+        for feature_dic in curve_dic.values():
+            for vendor_dic in feature_dic.values():
+                issued_values = [item['issued'] for item in vendor_dic['sample_data'].values()]
+                in_use_values = [item['in_use'] for item in vendor_dic['sample_data'].values()]
+
+                if 'Uncounted' in issued_values:
+                    avg_issued = 'Uncounted'
+                else:
+                    avg_issued = round(sum(issued_values) / len(issued_values), 1) if issued_values else 0
+
+                vendor_dic['summary'] = {
+                    'avg_issued': avg_issued,
+                    'avg_in_use': round(sum(in_use_values) / len(in_use_values), 1) if in_use_values else 0,
+                    'peak_in_use': max(in_use_values) if in_use_values else 0,
+                }
+
+        return curve_dic
 
     def get_curve_info(self):
         """
@@ -1926,8 +2030,6 @@ class LicensePanel(PanelBase):
                                     if data_dic:
                                         curve_dic.setdefault(feature, {})
                                         curve_dic[feature].setdefault(vendor_daemon, {'sample_data': {}, 'summary': {}})
-                                        issued_list = []
-                                        in_use_list = []
 
                                         # Get sample data
                                         for (i, sample_time) in enumerate(data_dic['sample_time']):
@@ -1943,21 +2045,9 @@ class LicensePanel(PanelBase):
 
                                             curve_dic[feature][vendor_daemon]['sample_data'][sample_time]['in_use'] += common.safe_float(in_use_num)
 
-                                            # Collect summary information
-                                            issued_list.append(curve_dic[feature][vendor_daemon]['sample_data'][sample_time]['issued'])
-                                            in_use_list.append(curve_dic[feature][vendor_daemon]['sample_data'][sample_time]['in_use'])
+                                curve_db_conn.close()
 
-                                        # Get summary data
-                                        if 'Uncounted' in issued_list:
-                                            avg_issued = 'Uncounted'
-                                        else:
-                                            avg_issued = round(sum(issued_list) / len(issued_list), 1)
-
-                                        avg_in_use = round(sum(in_use_list) / len(in_use_list), 1)
-                                        peak_in_use = max(in_use_list)
-                                        curve_dic[feature][vendor_daemon]['summary'] = {'avg_issued': avg_issued, 'avg_in_use': avg_in_use, 'peak_in_use': peak_in_use}
-
-                            curve_db_conn.close()
+        self.summarize_curve(curve_dic)
 
         if not curve_dic:
             common.bprint('No curve data is find.', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
@@ -2010,6 +2100,8 @@ class LicensePanel(PanelBase):
 
                     # Fill "Feature" item
                     item = QTableWidgetItem(feature)
+                    # Clickable (loads this feature's curve): bold to advertise it
+                    item.setFont(QFont('song', 9, QFont.Bold))
                     self.curve_tab_table.setItem(i, 0, item)
 
                     # Fill "Vendor" item
@@ -2120,14 +2212,18 @@ class LicensePanel(PanelBase):
         fig.clear()
         self.curve_tab_canvas.draw()
 
-        specified_license_feature = self.curve_tab_feature_line.text().strip()
+        specified_license_feature_list = self.curve_tab_feature_line.text().strip().split()
 
-        if not specified_license_feature:
+        if not specified_license_feature_list:
             self._draw_curve_hint('Select a Feature and click Check to generate usage curve.')
             return
-        elif specified_license_feature not in curve_dic:
+
+        # curve_dic is already keyword-filtered by get_curve_info (multi-keyword
+        # and fuzzy match); a whole-string membership test here would wrongly
+        # reject those inputs, so empty means no keyword matched
+        if not curve_dic:
             common.bprint('No valid feature is specified, will not generate curve.', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
-            self._draw_curve_hint('Feature "' + str(specified_license_feature) + '" has no data. Please verify the feature name and click Check again.')
+            self._draw_curve_hint('Feature "' + ' '.join(specified_license_feature_list) + '" has no data. Please verify the feature name and click Check again.')
             return
 
         # Print loading curve information message
@@ -2143,22 +2239,30 @@ class LicensePanel(PanelBase):
         sample_time_list = list(set(sample_time_list))
         sample_time_list.sort()
 
-        # Get issued/in_use list
+        # Get issued/in_use list: one aggregated point per sample_time, summed
+        # across all matched (feature, vendor) series — appending per series
+        # instead would desync x/y when several features or vendor daemons match
         issued_list = []
         in_use_list = []
 
         for sample_time in sample_time_list:
+            issued_num = 0
+            in_use_num = 0
+
             for feature in curve_dic.keys():
                 for vendor_daemon in curve_dic[feature].keys():
-                    if sample_time in curve_dic[feature][vendor_daemon]['sample_data'].keys():
-                        issued_num = curve_dic[feature][vendor_daemon]['sample_data'][sample_time]['issued']
-                        in_use_num = curve_dic[feature][vendor_daemon]['sample_data'][sample_time]['in_use']
+                    sample_data_dic = curve_dic[feature][vendor_daemon]['sample_data']
 
-                        if issued_num == 'Uncounted':
-                            issued_num = 0
+                    if sample_time in sample_data_dic:
+                        issued_value = sample_data_dic[sample_time]['issued']
+                        in_use_num += sample_data_dic[sample_time]['in_use']
 
-                        issued_list.append(issued_num)
-                        in_use_list.append(in_use_num)
+                        # 'Uncounted' issued cannot be summed numerically, count as 0
+                        if issued_value != 'Uncounted':
+                            issued_num += issued_value
+
+            issued_list.append(issued_num)
+            in_use_list.append(in_use_num)
 
         if sample_time_list and issued_list and in_use_list:
             # Update sample_time format
@@ -2355,13 +2459,15 @@ class LicensePanel(PanelBase):
         time.sleep(0.2)
         QApplication.processEvents()
 
-        utilization_dic = self.get_utilization_info()
+        try:
+            utilization_dic = self.get_utilization_info()
 
-        if utilization_dic:
+            # Always redraw: an empty result must clear the previous table/curve
             self.gen_utilization_tab_table(utilization_dic)
             self.update_utilization_tab_frame1(utilization_dic)
-
-        my_show_message.terminate()
+        finally:
+            my_show_message.terminate()
+            my_show_message.wait(3000)
 
     def get_utilization_info(self):
         """
@@ -2440,7 +2546,7 @@ class LicensePanel(PanelBase):
 
                                             utilization_dic[feature][vendor_daemon]['sample_data'][sample_date]['in_use'] += common.safe_float(in_use_num)
 
-                            utilization_db_conn.close()
+                                utilization_db_conn.close()
 
         # Count utilization/avg_utilization information. (Aggregated data from different license servers)
         for feature in utilization_dic.keys():
@@ -2544,6 +2650,8 @@ class LicensePanel(PanelBase):
 
                     # Fill "feature" item
                     item = QTableWidgetItem(feature)
+                    # Clickable (loads this feature's utilization): bold to advertise it
+                    item.setFont(QFont('song', 9, QFont.Bold))
                     self.utilization_tab_table.setItem(i, 0, item)
 
                     # Fill "vendor" item
@@ -2710,35 +2818,35 @@ class LicensePanel(PanelBase):
         (output_file, output_file_type) = QFileDialog.getSaveFileName(self, 'Export ' + str(table_type) + ' table', default_output_file, 'CSV Files (*.csv)')
 
         if output_file:
-            # Get table content
-            content_dic = {}
-            row_num = table_item.rowCount()
-            column_num = table_item.columnCount()
+            # 整段（收集表格内容 + 写盘）都要防：QAction 槽内未捕获异常
+            # 会 qFatal 中止整个 GUI。write_csv 的 PermissionError/OSError
+            # 与 title_list 列数不同步导致的 IndexError 属同类风险。
+            try:
+                # Get table content
+                content_dic = {}
+                row_num = table_item.rowCount()
+                column_num = table_item.columnCount()
 
-            for column in range(column_num):
-                column_list = []
+                for column in range(column_num):
+                    column_list = []
 
-                for row in range(row_num):
-                    if table_item.item(row, column):
-                        column_list.append(table_item.item(row, column).text())
-                    else:
-                        column_list.append('')
+                    for row in range(row_num):
+                        if table_item.item(row, column):
+                            column_list.append(table_item.item(row, column).text())
+                        else:
+                            column_list.append('')
 
-                content_dic.setdefault(title_list[column], column_list)
+                    content_dic.setdefault(title_list[column], column_list)
 
-            common.bprint('Writing ' + str(table_type) + ' table into "' + str(output_file) + '" ...', date_format='%Y-%m-%d %H:%M:%S')
-
-            common.write_csv(csv_file=output_file, content_dic=content_dic)
+                common.bprint('Writing ' + str(table_type) + ' table into "' + str(output_file) + '" ...', date_format='%Y-%m-%d %H:%M:%S')
+                common.write_csv(csv_file=output_file, content_dic=content_dic)
+            except Exception as error:
+                QMessageBox.warning(self, 'Export Failed',
+                                    f'Could not export "{output_file}":\n{error}')
 
 # ============================================================================
 # Export table (end)
 # ============================================================================
-
-    def closeEvent(self, event):
-        """
-        When window close, post-process.
-        """
-        common.bprint('Bye', date_format='%Y-%m-%d %H:%M:%S')
 
 
 #################
@@ -2754,6 +2862,7 @@ class LicenseLoadThread(QThread):
     """
 
     loaded = pyqtSignal(dict)
+    failed = pyqtSignal(str)
 
     def __init__(self, panel):
         super().__init__()
@@ -2766,7 +2875,13 @@ class LicenseLoadThread(QThread):
         self._stop_event.set()
 
     def run(self):
-        license_dic = self._fetch_license_info()
+        try:
+            license_dic = self._fetch_license_info()
+        except Exception as error:
+            if not self._stop_event.is_set():
+                self.failed.emit(str(error))
+
+            return
 
         if not self._stop_event.is_set():
             self.loaded.emit(license_dic or {})
@@ -2780,30 +2895,14 @@ class LicenseLoadThread(QThread):
         """
         panel = self._panel
 
-        LM_LICENSE_FILE_file = str(_LSFMONITOR_INSTALL_PATH) + '/config/license/LM_LICENSE_FILE'
-
         is_admin = (
             ('all' in panel.administrator_list) or
             ('ALL' in panel.administrator_list) or
             (USER in panel.administrator_list)
         )
 
-        if os.path.exists(LM_LICENSE_FILE_file) and is_admin:
-            # Collect non-empty/non-comment lines first; only override the
-            # LM_LICENSE_FILE environment variable when the platform file
-            # actually yields servers. An empty (comment-only) file must fall
-            # back to the shell's LM_LICENSE_FILE instead of clobbering it
-            parsed_servers = []
-
-            with open(LM_LICENSE_FILE_file, 'r') as LLF:
-                for line in LLF.readlines():
-                    line = line.strip()
-
-                    if (not re.match(r'^\s*$', line)) and (not re.match(r'^\s*#.*$', line)):
-                        parsed_servers.append(line)
-
-            if parsed_servers:
-                os.environ['LM_LICENSE_FILE'] = ':'.join(parsed_servers)
+        if is_admin:
+            common_license.apply_license_file(_LSFMONITOR_INSTALL_PATH, getattr(panel, 'cluster', ''))
 
         if not hasattr(config, 'lmstat_path'):
             config.lmstat_path = ''
@@ -2817,20 +2916,3 @@ class LicenseLoadThread(QThread):
         my_get_license_info = common_license.GetLicenseInfo(lmstat_path=config.lmstat_path, bsub_command=config.lmstat_bsub_command)
 
         return my_get_license_info.get_license_info()
-
-
-def main():
-    """Entry point: forward to the unified MainWindow focused on the License panel.
-
-    license_monitor keeps its own -f/-u/-t/-d args (same names as the unified
-    entry), so we inject --panel=license and delegate to gui.main_window.main().
-    """
-    sys.argv = [sys.argv[0]] + ['--panel', 'license'] + sys.argv[1:]
-
-    from gui import main_window
-
-    main_window.main()
-
-
-if __name__ == "__main__":
-    main()

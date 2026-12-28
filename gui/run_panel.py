@@ -3,19 +3,13 @@
 # File Name   : run_panel.py
 # Author      : liyanqing.1987
 # Created On  : 2026-08-24
-# Description : RunPanel — lightweight batch shell-command execution across
-#               cluster hosts. Embedded as an outer sidebar panel (between LICENSE
-#               and AI). Two inner tabs: RUN (filter hosts by Queue/Group, run
-#               commands, select/filter results by expression) and LOG (query
-#               past command history)
-#
-# Host inventory source: LSF bhosts output (same as the LSF HOSTS tab), via
-# context.get_lsf_host_info(). Assumes ssh passwordless access is configured
+# Description : RunPanel: batch shell-command execution across cluster hosts,
+#               with a RUN tab (filter hosts, run, filter results) and a LOG
+#               tab
 ################################
 
 import os
 import datetime
-
 from PyQt5.QtCore import Qt, QDate
 from PyQt5.QtGui import QIcon, QColor
 from PyQt5.QtWidgets import (
@@ -28,11 +22,48 @@ from common import common, common_config, common_db_path, common_pyqt5, common_r
 from gui.run_executor import RunThread
 from gui.panel_base import PanelBase
 from gui.theme import (
-    TEXT_SECONDARY, TEXT_DISABLED,
-    STATUS_RUN, STATUS_EXIT, STATUS_DONE,
+    TEXT_DISABLED,
+    STATUS_RUN, STATUS_EXIT, STATUS_DONE, STATUS_WARN,
 )
 
 from gui.version import USER
+
+
+LOG_VIEW_MAX_BYTES = 1024 * 1024
+
+
+def reset_results(result_dict, targets):
+    """Drop results only for the hosts about to rerun; keep the rest."""
+
+    return {host: result for host, result in result_dict.items() if host not in targets}
+
+
+def parse_run_timeout(text, default):
+    """Return a positive timeout in seconds; 0/negative/garbage means default.
+
+    Many users read "0" as "no timeout", but pexpect treats it as an immediate
+    timeout on every host — fall back to the configured default instead.
+    """
+    try:
+        value = int(str(text).strip())
+    except (TypeError, ValueError):
+        return default
+
+    return value if value > 0 else default
+
+
+def read_log_text(log_file, max_bytes=LOG_VIEW_MAX_BYTES):
+    """Return up to max_bytes of a run log; None when it is not a regular file.
+
+    The log path comes from the shared run_log.db (multi-user writable by
+    design), so only regular files are opened: a /dev/zero or FIFO planted
+    there would otherwise hang the GUI forever.
+    """
+    if not log_file or not os.path.isfile(log_file):
+        return None
+
+    with open(log_file, 'r', errors='replace') as handle:
+        return handle.read(max_bytes)
 
 
 class RunPanel(PanelBase):
@@ -43,11 +74,21 @@ class RunPanel(PanelBase):
     def __init__(self, context, parent=None, args=None):
         super().__init__(context, parent)
 
-        self.config_run = common_config.load_config('run')
+        self.config_run = common_config.load_config_required('run')
+        self.cluster = getattr(context, 'cluster', '') or ''
+
+        if self.cluster:
+            try:
+                reloaded_config = common_config.reload_config_for_cluster(self.cluster, 'run')
+
+                if reloaded_config is not None:
+                    self.config_run = reloaded_config
+            except Exception as error:
+                common.bprint(f'Failed to reload cluster run config for "{self.cluster}": {error}', level='Warning')
 
         # Initialize the run-history SQLite db file (shared, per-user tables)
         # resolve_db_path: config_run.db_path if set, else config.py db_path/run
-        run_db_path = common_db_path.resolve_db_path(self.config_run, 'run')
+        run_db_path = common_db_path.resolve_db_path(self.config_run, 'run', self.cluster)
         self.run_log_db_file = common_run_log.init_run_log_db(run_db_path)
 
         self.run_thread = None
@@ -58,6 +99,11 @@ class RunPanel(PanelBase):
         self.queue_host_dic = {}  # {queue: [hosts]} derived from lsf_host_info
         self.group_host_dic = {}  # {group: [hosts]} derived from lsf_host_info
 
+        # Guards the Queue/Group mutual reset: the programmatic setChecked()
+        # below emits currentTextChanged, which would otherwise re-enter the
+        # other combo's reset and clear the user's selection
+        self._dimension_reset_guard = False
+
         self.init_ui()
         # Load host inventory once the event loop runs (host list comes from the
         # LSF panel via context)
@@ -65,20 +111,35 @@ class RunPanel(PanelBase):
         QTimer.singleShot(0, self.refresh_hosts)
 
     def apply_entry_args(self, args):
-        """No special entry args for the run panel."""
-        return
+        """No RUN-specific filters; only honor the shared --tab selection."""
+        super().apply_entry_args(args)
 
     def cleanup(self):
         """Stop the executor before the panel is destroyed.
 
         The reference is intentionally kept: dropping it while the thread is
         still running would destroy a live QThread and abort the process.
+
+        stop() only prevents new hosts from starting; hosts already running
+        run to their own per-host timeout (`self.thread_timeout`, default 20s
+        via config_run.parallel_timeout). Waiting only 5s would let a live
+        thread be destroyed on window close → Qt qFatal abort. Wait at least
+        one per-host timeout plus a grace margin.
         """
         thread = self.run_thread
 
         if thread is not None:
             thread.stop()
-            thread.wait(5000)
+
+            per_host_timeout = getattr(thread, 'timeout', None) or 20
+            # 上限 30s：用户可把 Timeout(s) 填到 3600，若不封顶关窗会同步阻塞
+            # 近一小时（用户感知为“关不掉”）。超出上限后放弃等待，改用
+            # terminate + wait，避免窗口销毁时析构运行中的 QThread 触发 qFatal。
+            wait_ms = min(max(5000, int(per_host_timeout * 1000) + 2000), 30000)
+
+            if not thread.wait(wait_ms):
+                thread.terminate()
+                thread.wait(3000)
 
     def register_menubar_actions(self, menubar, shared_menus=None):
         """Register export action into the shared File menu."""
@@ -184,12 +245,12 @@ class RunPanel(PanelBase):
         self.select_input = QLineEdit()
         self.select_input.setPlaceholderText(
             "e.g. 'error' in output  |  result == 'FAIL'  |  startswith(host, 'n01')  (Enter or Check to apply)")
-        self.select_input.returnPressed.connect(self.apply_select)
+        self.select_input.returnPressed.connect(lambda: self.apply_select(check_all_on_empty=True))
         select_row.addWidget(bold('Select'))
         select_row.addWidget(self.select_input, 1)
         self.select_check_button = QPushButton('Check')
         self.select_check_button.setFixedWidth(80)
-        self.select_check_button.clicked.connect(self.apply_select)
+        self.select_check_button.clicked.connect(lambda: self.apply_select(check_all_on_empty=True))
         select_row.addWidget(self.select_check_button)
         layout.addLayout(select_row, 1, 0)
 
@@ -320,38 +381,38 @@ class RunPanel(PanelBase):
         splitter.setStretchFactor(1, 2)
         layout.addWidget(splitter, 1, 0)
 
-        self.log_dic_list = []
-
         # Auto-load recent history on first show (local DB, fast)
         from PyQt5.QtCore import QTimer
         QTimer.singleShot(0, self.query_log)
 
     def _on_log_row_clicked(self, item):
         """Click a row in the log table → show the log file content on the right."""
-        row = item.row()
+        # Header sorting physically reorders the table, so the record travels
+        # with the item (Qt.UserRole), never with a row index
+        entry = item.data(Qt.UserRole)
 
-        if row < 0 or row >= len(self.log_dic_list):
+        if entry is None:
             return
 
-        log_file = self.log_dic_list[row].get('log', '')
+        log_file = entry.get('log', '')
 
-        if log_file and os.path.exists(log_file):
-            try:
-                with open(log_file, 'r') as LF:
-                    self.log_detail_text.setPlainText(LF.read())
-            except Exception as warning:
-                self.log_detail_text.setPlainText(f'Failed to read log: {warning}')
+        try:
+            log_text = read_log_text(log_file)
+        except Exception as warning:
+            self.log_detail_text.setPlainText(f'Failed to read log: {warning}')
         else:
-            # No log file — show the command + output summary from the record
-            entry = self.log_dic_list[row]
-            summary = f"Command: {entry.get('command', '')}\n"
-            summary += f"User: {entry.get('user', '')} (login: {entry.get('login_user', '')})\n"
-            summary += f"Date: {entry.get('date', '')} {entry.get('time', '')}\n"
+            if log_text is not None:
+                self.log_detail_text.setPlainText(log_text)
+            else:
+                # No log file — show the command + output summary from the record
+                summary = f"Command: {entry.get('command', '')}\n"
+                summary += f"User: {entry.get('user', '')} (login: {entry.get('login_user', '')})\n"
+                summary += f"Date: {entry.get('date', '')} {entry.get('time', '')}\n"
 
-            if entry.get('hosts'):
-                summary += f"Hosts: {', '.join(entry.get('hosts', [])[:20])}\n"
+                if entry.get('hosts'):
+                    summary += f"Hosts: {', '.join(entry.get('hosts', [])[:20])}\n"
 
-            self.log_detail_text.setPlainText(summary)
+                self.log_detail_text.setPlainText(summary)
 
     # ============================================================================
     # Host inventory + Queue/Group combo population
@@ -472,12 +533,28 @@ class RunPanel(PanelBase):
                 combo.checkBoxList[i].setChecked(target)
 
     def _enforce_group_all(self):
+        if self._dimension_reset_guard:
+            return
+
         if self._combo_has_non_all(self.queue_combo):
-            self._reset_combo_to_all(self.group_combo)
+            self._dimension_reset_guard = True
+
+            try:
+                self._reset_combo_to_all(self.group_combo)
+            finally:
+                self._dimension_reset_guard = False
 
     def _enforce_queue_all(self):
+        if self._dimension_reset_guard:
+            return
+
         if self._combo_has_non_all(self.group_combo):
-            self._reset_combo_to_all(self.queue_combo)
+            self._dimension_reset_guard = True
+
+            try:
+                self._reset_combo_to_all(self.queue_combo)
+            finally:
+                self._dimension_reset_guard = False
 
     def _enqueue_apply_dimension_filter(self):
         """Debounce table rebuild while the user is ticking checkboxes."""
@@ -569,25 +646,35 @@ class RunPanel(PanelBase):
         overwritten by command results. Result (OK/FAIL/TIMEOUT/UNREACH) and
         Output are filled by on_host_finished after a command runs.
         """
+        # Preserve the user's checkbox selection across a filter rebuild;
+        # hosts not seen before default to checked
+        checked = {}
+
+        for row in range(self.host_table.rowCount()):
+            item = self.host_table.item(row, 0)
+
+            if item is not None:
+                checked[item.text()] = item.checkState() == Qt.Checked
+
         self.host_table.setSortingEnabled(False)
         self.host_table.setRowCount(0)
         self.host_table.setRowCount(len(hosts))
-        # Secondary text color (slate-600) — visible but not loud, unlike
-        # TEXT_DISABLED which is too faint to read against white
-        dim_color = QColor(TEXT_SECONDARY)
+        # Muted grey for placeholder '-' values, matching the disabled grey
+        # used by the other tabs' empty/absent cells
+        dim_color = QColor(TEXT_DISABLED)
 
         for row, host in enumerate(hosts):
             # Host column: checkbox + host text via editable item's setCheckState
             host_item = QTableWidgetItem(host)
             host_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            host_item.setCheckState(Qt.Checked)
+            host_item.setCheckState(Qt.Checked if checked.get(host, True) else Qt.Unchecked)
             self.host_table.setItem(row, 0, host_item)
 
             info = self.lsf_host_info.get(host, {})
 
             # Status: LSF bhosts status (ok/closed/unreach) — never overwritten.
-            # Colored like the LSF-HOSTS tab: ok green, fatal states red, the
-            # other closed_* states magenta
+            # Colored like the LSF-HOSTS tab: ok green, fatal and empty states
+            # red, the other closed_* states amber
             status = info.get('status', '') or '-'
             status_item = QTableWidgetItem(status)
             status_item.setForeground(QColor(self._lsf_status_color(status)))
@@ -611,11 +698,18 @@ class RunPanel(PanelBase):
 
             self.host_table.setItem(row, 3, group_item)
 
-            # Result: empty until a command runs (on_host_finished fills it)
-            self.host_table.setItem(row, 4, QTableWidgetItem(''))
+            # Result/Output: restore a previous run's outcome after a rebuild,
+            # otherwise the cells go blank while result_dict (used by Select)
+            # still holds the old state
+            result = self.result_dict.get(host, {})
+            result_text = result.get('status', '')
+            result_item = QTableWidgetItem(result_text)
 
-            # Output: empty until a command runs
-            self.host_table.setItem(row, 5, QTableWidgetItem(''))
+            if result_text:
+                result_item.setForeground(QColor(self._status_color(result_text)))
+
+            self.host_table.setItem(row, 4, result_item)
+            self.host_table.setItem(row, 5, QTableWidgetItem(result.get('output', '')))
 
         # Re-apply any active Select expression so checked/visible state tracks the filter
         self.apply_select()
@@ -659,18 +753,17 @@ class RunPanel(PanelBase):
             QMessageBox.warning(self, 'Warning', 'No host selected.')
             return
 
-        try:
-            timeout = int(self.timeout_input.text().strip())
-        except ValueError:
-            timeout = getattr(self.config_run, 'parallel_timeout', 20)
+        timeout = parse_run_timeout(self.timeout_input.text(),
+                                    getattr(self.config_run, 'parallel_timeout', 20))
 
         max_parallel = getattr(self.config_run, 'max_parallel', 512)
         default_ssh_command = getattr(self.config_run, 'default_ssh_command', None)
 
-        # Reset results for the hosts we are about to (re)run
-        # Status (col 1) stays as the LSF bhosts status — it is never overwritten
-        self.result_dict = {}
+        # Reset results only for the hosts we are about to (re)run. Other rows
+        # keep their cells, so dropping their dict entries made Select read a
+        # different state than the table showed.
         targets = set(hosts_list)
+        self.result_dict = reset_results(self.result_dict, targets)
 
         for row in range(self.host_table.rowCount()):
             host_item = self.host_table.item(row, 0)
@@ -763,13 +856,12 @@ class RunPanel(PanelBase):
         if status == 'ok':
             return STATUS_RUN
 
-        if status in ('unavail', 'unreach', 'closed_LIM'):
+        # Empty status is a broken row, never a normal one: same red as the
+        # fatal states so it cannot slip through as a harmless amber row
+        if status in ('', '-', 'unavail', 'unreach', 'closed_LIM'):
             return STATUS_EXIT
 
-        if status in ('-', ''):
-            return TEXT_DISABLED
-
-        return '#FF00FF'
+        return STATUS_WARN
 
     @staticmethod
     def _status_color(status):
@@ -779,7 +871,7 @@ class RunPanel(PanelBase):
             'FAIL': STATUS_EXIT,
             'UNREACH': STATUS_EXIT,
             'NO_PEXPECT': STATUS_DONE,
-        }.get(status, TEXT_SECONDARY)
+        }.get(status, TEXT_DISABLED)
 
     def on_progress(self, done, total):
         """Update progress overlay while running."""
@@ -797,9 +889,10 @@ class RunPanel(PanelBase):
 
     # ============================================================================
     # Select expression (run-style): matched rows are visible+checked,
-    # mismatched rows are hidden+unchecked. Empty expression → show+check all
+    # mismatched rows are hidden+unchecked. Empty expression → show all;
+    # check_all_on_empty also re-checks them (user action only, not rebuild)
     # ============================================================================
-    def apply_select(self, force=False):
+    def apply_select(self, force=False, check_all_on_empty=False):
         # Not while a batch is running — results are incomplete, re-applying
         # mid-run would hide/check rows whose output hasn't arrived yet
         # force=True bypasses this for the all-finished callback (run() has
@@ -812,10 +905,12 @@ class RunPanel(PanelBase):
         if not expr:
             for row in range(self.host_table.rowCount()):
                 self.host_table.setRowHidden(row, False)
-                cb = self.host_table.item(row, 0)
 
-                if cb is not None:
-                    cb.setCheckState(Qt.Checked)
+                if check_all_on_empty:
+                    cb = self.host_table.item(row, 0)
+
+                    if cb is not None:
+                        cb.setCheckState(Qt.Checked)
 
             return
 
@@ -854,8 +949,12 @@ class RunPanel(PanelBase):
             try:
                 matched = bool(common.safe_eval_expr(expr, names))
             except Exception:
-                matched = True
+                # A malformed expression must only reveal every row, never
+                # re-check them: silently ticking all hosts lets a single typo
+                # send the command to the whole cluster on the next Run.
+                self.host_table.setRowHidden(row, False)
                 err = True
+                continue
 
             self.host_table.setRowHidden(row, not matched)
 
@@ -864,7 +963,7 @@ class RunPanel(PanelBase):
 
         if err:
             common.bprint(
-                f'Invalid Select expression "{expr}" — showing all rows.',
+                f'Invalid Select expression "{expr}" — showing all rows (checks unchanged).',
                 level='Warning',
             )
 
@@ -897,7 +996,7 @@ class RunPanel(PanelBase):
                 item = self.host_table.item(row, col)
                 content_dic[title].append(item.text() if item is not None else '')
 
-        common.write_csv(csv_file, content_dic)
+        self._write_csv_safely(csv_file, content_dic)
 
     def export_log_table(self):
         """Export the RUN-LOG history table to CSV."""
@@ -920,7 +1019,20 @@ class RunPanel(PanelBase):
                 item = self.log_table.item(row, col)
                 content_dic[title].append(item.text() if item is not None else '')
 
-        common.write_csv(csv_file, content_dic)
+        self._write_csv_safely(csv_file, content_dic)
+
+    def _write_csv_safely(self, csv_file, content_dic):
+        """Export to CSV; a write failure must not abort the GUI.
+
+        write_csv -> pandas.to_csv raises PermissionError/OSError on an
+        unwritable path; uncaught in a QAction slot that kills the process.
+        """
+
+        try:
+            common.write_csv(csv_file, content_dic)
+        except Exception as error:
+            QMessageBox.warning(self, 'Export Failed',
+                                f'Could not write "{csv_file}":\n{error}')
 
     # ============================================================================
     # Command history
@@ -949,7 +1061,7 @@ class RunPanel(PanelBase):
         """
         from common import common_db_path
 
-        return str(common_db_path.resolve_db_path(self.config_run, 'run'))
+        return str(common_db_path.resolve_db_path(self.config_run, 'run', self.cluster))
 
     def _record_history_end(self):
         meta = getattr(self, '_history_meta', None)
@@ -1031,7 +1143,6 @@ class RunPanel(PanelBase):
 
         self.log_table.setSortingEnabled(False)
         self.log_table.setRowCount(0)
-        self.log_dic_list = []
 
         entry_list = common_run_log.search_run_history(
             db_file=self.run_log_db_file,
@@ -1042,14 +1153,17 @@ class RunPanel(PanelBase):
         )
 
         for entry in entry_list:
-            self.log_dic_list.append(entry)
-
             row = self.log_table.rowCount()
             self.log_table.insertRow(row)
-            self.log_table.setItem(row, 0, QTableWidgetItem(f"{entry.get('date', '')} {entry.get('time', '')}"))
-            self.log_table.setItem(row, 1, QTableWidgetItem(entry.get('user', '')))
-            self.log_table.setItem(row, 2, QTableWidgetItem(entry.get('login_user', '')))
-            self.log_table.setItem(row, 3, QTableWidgetItem(entry.get('command', '')))
+
+            # The record travels on every cell: header sorting reorders rows
+            # physically, so the click handler must not use item.row()
+            for column, text in enumerate((f"{entry.get('date', '')} {entry.get('time', '')}",
+                                          entry.get('user', ''), entry.get('login_user', ''),
+                                          entry.get('command', ''))):
+                cell = QTableWidgetItem(text)
+                cell.setData(Qt.UserRole, entry)
+                self.log_table.setItem(row, column, cell)
 
             # Log icon column (col 4). Magnifier = a log file exists
             # (click the row to view it on the right); '-' = no log
@@ -1058,9 +1172,12 @@ class RunPanel(PanelBase):
 
             if log_file and os.path.exists(log_file):
                 log_item = QTableWidgetItem()
+                log_item.setData(Qt.UserRole, entry)
                 log_item.setIcon(QIcon(str(os.environ.get('LSFMONITOR_INSTALL_PATH', '')) + '/data/pictures/magnifier.png'))
                 self.log_table.setItem(row, 4, log_item)
             else:
-                self.log_table.setItem(row, 4, QTableWidgetItem('-'))
+                dash_item = QTableWidgetItem('-')
+                dash_item.setData(Qt.UserRole, entry)
+                self.log_table.setItem(row, 4, dash_item)
 
         self.log_table.setSortingEnabled(True)

@@ -3,8 +3,10 @@
 # File Name   : license_sample.py
 # Author      : liyanqing.1987
 # Created On  : 2023-04-23 17:30:35
-# Description :
+# Description : Sample license feature usage and utilization from lmstat into
+#               per-vendor SQLite databases
 ################################
+
 import os
 import re
 import sys
@@ -19,22 +21,36 @@ from common import common
 from common import common_config
 from common import common_db_path
 from common import common_license
+from common import common_lsf
 from common import common_sqlite3
 
 # License config loaded via the unified loader (base config/config_license.py
 # overlaid by ~/.lsfMonitor/config/config_license.py)
-config = common_config.load_config('license')
+config = common_config.load_config_required('license')
 os.environ['PYTHONUNBUFFERED'] = '1'
 
+# Tables per sampling round that may gain indexes. Keeps the catch-up for a
+# pre-existing db from competing with the sampling itself.
+INDEX_HEAL_LIMIT = 50
 
-def _q(value):
-    """Escape a value for a single-quoted SQL string literal (SQLite '' rule).
 
-    Used for the WHERE clauses in sample_usage_info whose values come from
-    lmstat output (feature/user/...). update_sql_table_data has no parameter
-    binding hook, so we escape manually instead.
-    """
-    return str(value).replace("'", "''")
+def init_cluster_config():
+    """Reload config_license for the current cluster; return its name."""
+    global config
+
+    (_tool, _tool_version, cluster, _master) = common_lsf.get_lsid_info()
+    cluster = str(cluster or '')
+
+    if cluster:
+        try:
+            reloaded_config = common_config.reload_config_for_cluster(cluster, 'license')
+
+            if reloaded_config is not None:
+                config = reloaded_config
+        except Exception as error:
+            common.bprint(f'Failed to reload cluster license config for "{cluster}": {error}', level='Warning')
+
+    return cluster
 
 
 def read_args():
@@ -48,29 +64,15 @@ license_sample — EDA License 数据采样工具
 采集 FlexNet license 服务器的 feature 使用情况，存入 SQLite 数据库，
 供 license_monitor GUI 查询和展示。
 
-从 config/license/LM_LICENSE_FILE 读取 license 服务器列表。
+从 config/license/LM_LICENSE_FILE_<CLUSTER>（优先）或 config/license/LM_LICENSE_FILE 读取 license 服务器列表。
 数据存储在 config_license.py 的 db_path 下（为空时回退到 config.py 的 db_path/license，
 默认 <install>/db/license/）。
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-使用示例：
-
-  # 采集 usage（feature 占用快照：谁在用、用多少）
-  license_sample -u
-
-  # 采集 utilization（feature 利用率统计）
-  license_sample -U
-
-  # 同时采集两者（推荐）
-  license_sample -u -U
-
-  # 清理过期数据（按 config_license.py 的 cleanup_expire_days 配置）
-  license_sample -c
-
 推荐 crontab 配置：
   */30 * * * * license_sample -u -U    # 每 30 分钟采集一次
-  3 0 * * * license_sample -c         # 每天清理过期数据
+  17 3 * * * license_sample -c        # 每天清理过期数据（避开 :00/:30 采样边界）
 """,
     )
 
@@ -100,10 +102,11 @@ class Sampling:
     """
     Sample and save license feature information.
     """
-    def __init__(self, usage_sampling, utilization_sampling, cleanup_sampling=False):
+    def __init__(self, usage_sampling, utilization_sampling, cleanup_sampling=False, cluster=''):
         self.usage_sampling = usage_sampling
         self.utilization_sampling = utilization_sampling
         self.cleanup_sampling = cleanup_sampling
+        self.cluster = cluster
 
         # Get sample time
         self.sample_second = int(time.time())
@@ -112,8 +115,7 @@ class Sampling:
 
         # Data retention days for cleanup. Mirrors bsample's mechanism: a dict
         # keyed by item name, overridable via config_license.py's
-        # cleanup_expire_days. license_sample has no cluster reload so we read
-        # it directly here
+        # cleanup_expire_days (cluster override applied by init_cluster_config)
         default_cleanup_expire_days = {
             'usage': 90,
             'utilization': 90,
@@ -135,24 +137,7 @@ class Sampling:
         # Get self.license_dic
         common.bprint('>>> Sampling license usage information ...', date_format='%Y-%m-%d %H:%M:%S')
 
-        LM_LICENSE_FILE_file = str(os.environ['LSFMONITOR_INSTALL_PATH']) + '/config/license/LM_LICENSE_FILE'
-
-        # Collect non-empty/non-comment lines first; only override the
-        # LM_LICENSE_FILE environment variable when the platform file
-        # actually yields servers. An empty (comment-only) file must fall
-        # back to the shell's LM_LICENSE_FILE instead of clobbering it
-        parsed_servers = []
-
-        if os.path.exists(LM_LICENSE_FILE_file):
-            with open(LM_LICENSE_FILE_file, 'r') as LLF:
-                for line in LLF.readlines():
-                    line = line.strip()
-
-                    if (not re.match(r'^\s*$', line)) and (not re.match(r'^\s*#.*$', line)):
-                        parsed_servers.append(line)
-
-        if parsed_servers:
-            os.environ['LM_LICENSE_FILE'] = ':'.join(parsed_servers)
+        common_license.apply_license_file(os.environ['LSFMONITOR_INSTALL_PATH'], self.cluster)
 
         if not hasattr(config, 'lmstat_path'):
             config.lmstat_path = ''
@@ -193,7 +178,7 @@ class Sampling:
         uses sample_date (TEXT 'YYYYMMDD').
         """
         # resolve_db_path: config_license.db_path if set, else config.py db_path/license
-        db_root = common_db_path.resolve_db_path(config, 'license')
+        db_root = common_db_path.resolve_db_path(config, 'license', self.cluster)
         license_server_root = db_root + '/license_server'
 
         if not os.path.isdir(license_server_root):
@@ -265,6 +250,8 @@ class Sampling:
                         if total_deleted > 0:
                             common.bprint(f'Deleted {total_deleted} expired rows from {cleaned_tables} tables.', date_format='%Y-%m-%d %H:%M:%S', indent=4)
                             conn.execute('VACUUM')
+
+                        common.bprint(f'Done (cleanup: {cleaned_tables} tables, {total_deleted} rows).', date_format='%Y-%m-%d %H:%M:%S', indent=4)
                     except Exception as error:
                         common.bprint(f'Failed on cleaning up "{db_file}": {error}', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
                     finally:
@@ -284,19 +271,52 @@ class Sampling:
         """
         common.bprint('>>> Sampling usage info ...', date_format='%Y-%m-%d %H:%M:%S')
 
+        if not self.license_dic:
+            raise RuntimeError('lmstat returned no data for any license server.')
+
+        total_features = sum(len(self.license_dic[server]['vendor_daemon'][vendor]['feature'])
+                             for server in self.license_dic
+                             for vendor in self.license_dic[server]['vendor_daemon'])
+
+        # common_license emits a DOWN placeholder per configured port@host when
+        # lmstat fails, so license_dic is non-empty even when nothing was sampled
+        if not total_features:
+            raise RuntimeError('lmstat returned no feature for any license server.')
+
+        common.bprint(f'* lmstat -a -i ({len(self.license_dic)} servers / {total_features} features)', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+        common.bprint('* Hint (usage): network queries; usually 10-60 seconds.', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+        t_start = time.time()
+
         feature_count = 0
+        failed_usage_db_list = []
 
         for license_server in self.license_dic.keys():
             for vendor_daemon in self.license_dic[license_server]['vendor_daemon'].keys():
-                db_path = str(common_db_path.resolve_db_path(config, 'license')) + '/license_server/' + str(license_server) + '/' + str(vendor_daemon)
+                db_path = str(common_db_path.resolve_db_path(config, 'license', self.cluster)) + '/license_server/' + str(license_server) + '/' + str(vendor_daemon)
 
                 self.create_db_path(db_path)
 
                 usage_db_file = str(db_path) + '/usage.db'
                 (result, usage_db_conn) = common_sqlite3.connect_db_file(usage_db_file, mode='write')
 
+                if result != 'passed':
+                    # Connect failure must reach the exit code (loud-failure
+                    # contract) but not skip other vendors' dbs: collect and
+                    # raise after the loop via failed_usage_db_list.
+                    failed_usage_db_list.append(usage_db_file)
+                    continue
+
                 if result == 'passed':
                     usage_table_list = common_sqlite3.get_sql_table_list(usage_db_file, usage_db_conn)
+
+                    # Catch up indexes on pre-existing tables. The sampler owns
+                    # the db, so this needs no manual migration step; each index
+                    # commits on its own and the per-round cap keeps a large
+                    # catch-up from starving the sampling in one run.
+                    healed_num = common_sqlite3.heal_missing_indexes(usage_db_file, usage_db_conn, usage_table_list, common_sqlite3.LICENSE_USAGE_INDEX_TARGET_LIST, max_tables=INDEX_HEAL_LIMIT)
+
+                    if healed_num:
+                        common.bprint(f'Indexed {healed_num} existing table(s) in "{usage_db_file}".', date_format='%Y-%m-%d %H:%M:%S', indent=4)
 
                     key_list = ['id', 'sample_second', 'sample_time', 'server', 'vendor', 'feature', 'user', 'submit_host', 'execute_host', 'num', 'version', 'start_second', 'start_time']
                     key_type_list = ['INTEGER PRIMARY KEY AUTOINCREMENT', 'INTEGER', 'TEXT', 'TEXT', 'TEXT', 'TEXT', 'TEXT', 'TEXT', 'TEXT', 'TEXT', 'TEXT', 'INTEGER', 'TEXT']
@@ -305,43 +325,68 @@ class Sampling:
                         usage_table_name = feature
                         feature_count += 1
 
-                        common.bprint(f'Sampling usage info for "{license_server}/{vendor_daemon}/{feature}" ...', date_format='%Y-%m-%d %H:%M:%S', indent=4)
-
                         if usage_table_name not in usage_table_list:
-                            # Build the table schema and create the table
-                            key_string = common_sqlite3.gen_sql_table_key_string(key_list, key_type_list)
-                            common_sqlite3.create_sql_table(usage_db_file, usage_db_conn, usage_table_name, key_string, commit=False)
+                            # Keep going on a single feature failure so the
+                            # vendor db write (commit below) still happens for
+                            # the healthy features; error is logged per feature
+                            # (same contract as the sync branch below)
+                            try:
+                                # Build the table schema and create the table
+                                key_string = common_sqlite3.gen_sql_table_key_string(key_list, key_type_list)
+                                common_sqlite3.must_write(common_sqlite3.create_sql_table(usage_db_file, usage_db_conn, usage_table_name, key_string, commit=False), 'create_sql_table usage_db_file')
 
-                            for usage_dic in self.license_dic[license_server]['vendor_daemon'][vendor_daemon]['feature'][feature]['in_use_info']:
-                                start_second = common_license.switch_start_time(usage_dic['start_time'], compare_second=self.sample_second)
-                                value_list = ['NULL', self.sample_second, self.sample_time, license_server, vendor_daemon, feature, usage_dic['user'], usage_dic['submit_host'], usage_dic['execute_host'], usage_dic['license_num'], usage_dic['version'], start_second, usage_dic['start_time']]
-                                value_string = common_sqlite3.gen_sql_table_value_string(value_list, autoincrement=True)
-                                common_sqlite3.insert_into_sql_table(usage_db_file, usage_db_conn, usage_table_name, value_string, commit=False)
-                        else:
-                            # Row-count cleanup (100000-item cap) removed; expiry
-                            # is now time-based via `license_sample -c` reading
-                            # config_license.py's cleanup_expire_days
+                                # Index the time columns so historical range queries
+                                # do not full-scan every feature table and checkout
+                                # matching can use the start_time index (existing
+                                # tables are caught up by heal_missing_indexes above)
+                                common_sqlite3.create_sql_index(usage_db_file, usage_db_conn, usage_table_name, 'sample_second', index_prefix='idx_license', commit=False)
+                                common_sqlite3.create_sql_index(usage_db_file, usage_db_conn, usage_table_name, 'start_time', index_prefix='idx_license_time', commit=False)
 
-                            for usage_dic in self.license_dic[license_server]['vendor_daemon'][vendor_daemon]['feature'][feature]['in_use_info']:
-                                select_condition = "WHERE server=? AND vendor=? AND feature=? AND user=? AND submit_host=? AND execute_host=? AND num=? AND version=? AND start_time=?"
-                                select_params = [str(license_server), str(vendor_daemon), str(feature), str(usage_dic['user']), str(usage_dic['submit_host']), str(usage_dic['execute_host']), str(usage_dic['license_num']), str(usage_dic['version']), str(usage_dic['start_time'])]
-                                usage_db_data_dic = common_sqlite3.get_sql_table_data(usage_db_file, usage_db_conn, usage_table_name, ['server', 'vendor', 'feature'], select_condition, select_params=select_params)
-
-                                if usage_db_data_dic:
-                                    # Replace sql table value
-                                    set_condition = "SET sample_second='" + str(self.sample_second) + "', sample_time='" + str(self.sample_time) + "'"
-                                    where_condition = "WHERE server='" + _q(license_server) + "' AND vendor='" + _q(vendor_daemon) + "' AND feature='" + _q(feature) + "' AND user='" + _q(usage_dic['user']) + "' AND submit_host='" + _q(usage_dic['submit_host']) + "' AND execute_host='" + _q(usage_dic['execute_host']) + "' AND num='" + _q(usage_dic['license_num']) + "' AND version='" + _q(usage_dic['version']) + "' AND start_time='" + _q(usage_dic['start_time']) + "'"
-                                    common_sqlite3.update_sql_table_data(usage_db_file, usage_db_conn, usage_table_name, set_condition, where_condition, commit=False)
-                                else:
+                                for usage_dic in self.license_dic[license_server]['vendor_daemon'][vendor_daemon]['feature'][feature]['in_use_info']:
                                     start_second = common_license.switch_start_time(usage_dic['start_time'], compare_second=self.sample_second)
                                     value_list = ['NULL', self.sample_second, self.sample_time, license_server, vendor_daemon, feature, usage_dic['user'], usage_dic['submit_host'], usage_dic['execute_host'], usage_dic['license_num'], usage_dic['version'], start_second, usage_dic['start_time']]
                                     value_string = common_sqlite3.gen_sql_table_value_string(value_list, autoincrement=True)
-                                    common_sqlite3.insert_into_sql_table(usage_db_file, usage_db_conn, usage_table_name, value_string, commit=False)
+                                    common_sqlite3.must_write(common_sqlite3.insert_into_sql_table(usage_db_file, usage_db_conn, usage_table_name, value_string, commit=False), 'insert_into_sql_table usage_db_file')
+                            except Exception as error:
+                                common.bprint('Failed on writing usage rows of feature "' + str(usage_table_name) + '" of db_file "' + str(usage_db_file) + '".', level='Warning', date_format='%Y-%m-%d %H:%M:%S')
+                                common.bprint(error, color='yellow', display_method=1, indent=11)
+                        else:
+                            # Batch-match checkouts instead of one full-table
+                            # SELECT per checkout: on the production deployment
+                            # that was 18k scans and ~7 minutes per run
+                            usage_list = self.license_dic[license_server]['vendor_daemon'][vendor_daemon]['feature'][feature]['in_use_info']
 
-                    usage_db_conn.commit()
+                            # Keep going on a single feature failure so the
+                            # vendor db write (commit below) still happens for
+                            # the healthy features; error is logged per feature
+                            try:
+                                common_license.sync_usage_rows(usage_db_conn, usage_table_name, license_server, vendor_daemon, feature, usage_list, self.sample_second, self.sample_time)
+                            except Exception as error:
+                                common.bprint('Failed on syncing usage rows of feature "' + str(usage_table_name) + '" of db_file "' + str(usage_db_file) + '".', level='Warning', date_format='%Y-%m-%d %H:%M:%S')
+                                common.bprint(error, color='yellow', display_method=1, indent=11)
+
+                    commit_ok = False
+
+                    try:
+                        commit_ok = common_sqlite3.commit_shared(usage_db_conn)
+                    except Exception as error:
+                        common.bprint('Failed to commit usage db "' + str(usage_db_file) + '".', level='Error', date_format='%Y-%m-%d %H:%M:%S')
+                        common.bprint(error, color='red', display_method=1, indent=11)
+
                     usage_db_conn.close()
 
-        common.bprint(f'Done ({feature_count} features).', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+                    if not commit_ok:
+                        # A failed write must not be silent. Defer the raise to
+                        # after the loop: later servers/vendors have their own
+                        # db files and connections, so one failed commit must
+                        # not skip their sampling; the final raise keeps the
+                        # child process non-zero (loud-failure contract)
+                        failed_usage_db_list.append(usage_db_file)
+
+        if failed_usage_db_list:
+            raise RuntimeError(f'Failed to commit usage db: {", ".join(failed_usage_db_list)}')
+
+        common.bprint(f'Done (usage: {feature_count} features, {time.time() - t_start:.1f}s).', date_format='%Y-%m-%d %H:%M:%S', indent=4)
 
     def sample_utilization_info(self):
         """
@@ -349,47 +394,101 @@ class Sampling:
         """
         common.bprint('>>> Sampling utilization info ...', date_format='%Y-%m-%d %H:%M:%S')
 
+        if not self.license_dic:
+            raise RuntimeError('lmstat returned no data for any license server.')
+
+        total_features = sum(len(self.license_dic[server]['vendor_daemon'][vendor]['feature'])
+                             for server in self.license_dic
+                             for vendor in self.license_dic[server]['vendor_daemon'])
+
+        # Same DOWN-placeholder guard as sample_usage_info
+        if not total_features:
+            raise RuntimeError('lmstat returned no feature for any license server.')
+
+        common.bprint(f'* issued/in_use per feature ({len(self.license_dic)} servers / {total_features} features)', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+        common.bprint('* Hint (utilization): usually 10-60 seconds.', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+        t_start = time.time()
+
         feature_count = 0
+        commit_ok = True
+        failed_utilization_db_list = []
 
         for license_server in self.license_dic.keys():
             for vendor_daemon in self.license_dic[license_server]['vendor_daemon'].keys():
-                db_path = str(common_db_path.resolve_db_path(config, 'license')) + '/license_server/' + str(license_server) + '/' + str(vendor_daemon)
+                db_path = str(common_db_path.resolve_db_path(config, 'license', self.cluster)) + '/license_server/' + str(license_server) + '/' + str(vendor_daemon)
 
                 self.create_db_path(db_path)
 
                 utilization_db_file = str(db_path) + '/utilization.db'
                 (result, utilization_db_conn) = common_sqlite3.connect_db_file(utilization_db_file, mode='write')
 
+                if result != 'passed':
+                    # Same contract as sample_usage_info: collect the failure and
+                    # raise after the loop so other vendors still write.
+                    failed_utilization_db_list.append(utilization_db_file)
+                    continue
+
                 if result == 'passed':
+                    # Per-vendor reset (same as sample_usage_info): commit_ok is
+                    # sticky below ("... and commit_ok"), so without a reset one
+                    # failed vendor would wrongly mark every later healthy
+                    # vendor's db as failed too.
+                    commit_ok = True
                     utilization_table_list = common_sqlite3.get_sql_table_list(utilization_db_file, utilization_db_conn)
                     feature_utilization_dic = self.get_feature_utilization_info(specified_license_server=license_server, specified_vendor_daemon=vendor_daemon)
 
                     key_list = ['sample_second', 'sample_time', 'issued', 'in_use', 'utilization']
                     key_type_list = ['INTEGER PRIMARY KEY', 'TEXT', 'TEXT', 'INTEGER', 'TEXT']
 
-                    for (feature, feature_dic) in feature_utilization_dic.items():
-                        utilization_table_name = feature
-                        feature_count += 1
+                    # Same contract as sample_usage_info: each vendor owns its own
+                    # db file, so one failed write must not skip the remaining
+                    # vendors. The failure is collected here and raised after the
+                    # loop, which keeps the child process non-zero while other
+                    # vendors still land their data.
+                    try:
+                        for (feature, feature_dic) in feature_utilization_dic.items():
+                            utilization_table_name = feature
+                            feature_count += 1
 
-                        common.bprint(f'Sampling utilization info for "{license_server}/{vendor_daemon}/{feature}" ...', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+                            # Row-count cleanup (100000-item cap) removed; expiry is
+                            # now time-based via `license_sample -c`
 
-                        # Row-count cleanup (100000-item cap) removed; expiry is
-                        # now time-based via `license_sample -c`
+                            if utilization_table_name not in utilization_table_list:
+                                key_string = common_sqlite3.gen_sql_table_key_string(key_list, key_type_list)
+                                common_sqlite3.must_write(common_sqlite3.create_sql_table(utilization_db_file, utilization_db_conn, utilization_table_name, key_string, commit=False), 'create_sql_table utilization_db_file')
 
-                        if utilization_table_name not in utilization_table_list:
-                            key_string = common_sqlite3.gen_sql_table_key_string(key_list, key_type_list)
-                            common_sqlite3.create_sql_table(utilization_db_file, utilization_db_conn, utilization_table_name, key_string, commit=False)
+                            value_list = [self.sample_second, self.sample_time, feature_dic['issued'], feature_dic['in_use'], feature_dic['utilization']]
+                            value_string = common_sqlite3.gen_sql_table_value_string(value_list)
+                            common_sqlite3.must_write(common_sqlite3.insert_into_sql_table(utilization_db_file, utilization_db_conn, utilization_table_name, value_string, commit=False), 'insert_into_sql_table utilization_db_file')
+                    except Exception as error:
+                        commit_ok = False
+                        common.bprint('Failed on writing utilization db "' + str(utilization_db_file) + '".', level='Error', date_format='%Y-%m-%d %H:%M:%S')
+                        common.bprint(error, color='yellow', display_method=1, indent=11)
 
-                        value_list = [self.sample_second, self.sample_time, feature_dic['issued'], feature_dic['in_use'], feature_dic['utilization']]
-                        value_string = common_sqlite3.gen_sql_table_value_string(value_list)
-                        common_sqlite3.insert_into_sql_table(utilization_db_file, utilization_db_conn, utilization_table_name, value_string, commit=False)
+                    try:
+                        # commit_shared returns False when the connection was
+                        # abandoned after a heal — treat that as a failed commit
+                        commit_ok = common_sqlite3.commit_shared(utilization_db_conn) and commit_ok
+                    except Exception as error:
+                        commit_ok = False
+                        common.bprint('Failed to commit utilization db "' + str(utilization_db_file) + '".', level='Warning', date_format='%Y-%m-%d %H:%M:%S')
+                        common.bprint(error, color='yellow', display_method=1, indent=11)
 
-                    utilization_db_conn.commit()
                     utilization_db_conn.close()
 
-        common.bprint(f'Done ({feature_count} features).', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+                    # Same loud-failure contract as sample_usage_info: a failed
+                    # commit must reach failed_utilization_db_list so the final
+                    # raise keeps the child process non-zero
+                    if not commit_ok:
+                        failed_utilization_db_list.append(utilization_db_file)
 
-        self.count_utilization_day_info()
+        if failed_utilization_db_list:
+            raise RuntimeError(f'Failed to write utilization db: {", ".join(failed_utilization_db_list)}')
+
+        common.bprint(f'Done (utilization: {feature_count} features, {time.time() - t_start:.1f}s).', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+
+        if commit_ok:
+            self.count_utilization_day_info()
 
     def get_feature_utilization_info(self, specified_license_server, specified_vendor_daemon):
         """
@@ -446,15 +545,23 @@ class Sampling:
         """
         Count license feature utilization day info and save it into sqlite db.
         """
-        common.bprint('', date_format='%Y-%m-%d %H:%M:%S')
         common.bprint('>>> Counting utilization (day average) info ...', date_format='%Y-%m-%d %H:%M:%S')
+        common.bprint('* Hint (utilization_day): scans retained utilization_day tables; usually 10-60 seconds.', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+        t_start = time.time()
 
         table_count = 0
+        failed_utilization_day_db_list = []
 
         for license_server in self.license_dic.keys():
             for vendor_daemon in self.license_dic[license_server]['vendor_daemon'].keys():
-                utilization_day_db_file = str(common_db_path.resolve_db_path(config, 'license')) + '/license_server/' + str(license_server) + '/' + str(vendor_daemon) + '/utilization_day.db'
+                utilization_day_db_file = str(common_db_path.resolve_db_path(config, 'license', self.cluster)) + '/license_server/' + str(license_server) + '/' + str(vendor_daemon) + '/utilization_day.db'
                 (result, utilization_day_db_conn) = common_sqlite3.connect_db_file(utilization_day_db_file, mode='write')
+
+                if result != 'passed':
+                    # Connect failure collected into the same failed list the
+                    # loop already raises on (loud-failure contract).
+                    failed_utilization_day_db_list.append(utilization_day_db_file)
+                    continue
 
                 if result == 'passed':
                     utilization_day_table_list = common_sqlite3.get_sql_table_list(utilization_day_db_file, utilization_day_db_conn)
@@ -463,39 +570,59 @@ class Sampling:
                     key_list = ['sample_date', 'issued', 'in_use', 'utilization']
                     key_type_list = ['TEXT PRIMARY KEY', 'TEXT', 'INTEGER', 'TEXT']
 
-                    for (utilization_day_table_name, utilization_day_table_dic) in utilization_day_dic.items():
-                        table_count += 1
+                    try:
+                        for (utilization_day_table_name, utilization_day_table_dic) in utilization_day_dic.items():
+                            table_count += 1
 
-                        common.bprint(f'Counting utilization (day average) info for "{license_server}/{vendor_daemon}/{utilization_day_table_name}" ...', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+                            if utilization_day_table_name not in utilization_day_table_list:
+                                key_string = common_sqlite3.gen_sql_table_key_string(key_list, key_type_list)
+                                common_sqlite3.must_write(common_sqlite3.create_sql_table(utilization_day_db_file, utilization_day_db_conn, utilization_day_table_name, key_string, commit=False), 'create_sql_table utilization_day_db_file')
 
-                        if utilization_day_table_name not in utilization_day_table_list:
-                            key_string = common_sqlite3.gen_sql_table_key_string(key_list, key_type_list)
-                            common_sqlite3.create_sql_table(utilization_day_db_file, utilization_day_db_conn, utilization_day_table_name, key_string, commit=False)
-
-                            value_list = [self.sample_date, utilization_day_table_dic['issued'], utilization_day_table_dic['in_use'], utilization_day_table_dic['utilization']]
-                            value_string = common_sqlite3.gen_sql_table_value_string(value_list)
-                            common_sqlite3.insert_into_sql_table(utilization_day_db_file, utilization_day_db_conn, utilization_day_table_name, value_string, commit=False)
-                        else:
-                            # Row-count cleanup (3650-item cap) removed; expiry is
-                            # now time-based via `license_sample -c`
-
-                            select_condition = "WHERE sample_date='" + str(self.sample_date) + "'"
-                            utilization_day_db_data_dic = common_sqlite3.get_sql_table_data(utilization_day_db_file, utilization_day_db_conn, utilization_day_table_name, ['issued', 'in_use', 'utilization'], select_condition)
-
-                            if utilization_day_db_data_dic:
-                                # Replace sql table value
-                                set_condition = "SET issued='" + str(utilization_day_table_dic['issued']) + "', in_use='" + str(utilization_day_table_dic['in_use']) + "', utilization='" + str(utilization_day_table_dic['utilization']) + "'"
-                                where_condition = "WHERE sample_date='" + str(self.sample_date) + "'"
-                                common_sqlite3.update_sql_table_data(utilization_day_db_file, utilization_day_db_conn, utilization_day_table_name, set_condition, where_condition, commit=False)
-                            else:
                                 value_list = [self.sample_date, utilization_day_table_dic['issued'], utilization_day_table_dic['in_use'], utilization_day_table_dic['utilization']]
                                 value_string = common_sqlite3.gen_sql_table_value_string(value_list)
-                                common_sqlite3.insert_into_sql_table(utilization_day_db_file, utilization_day_db_conn, utilization_day_table_name, value_string, commit=False)
+                                common_sqlite3.must_write(common_sqlite3.insert_into_sql_table(utilization_day_db_file, utilization_day_db_conn, utilization_day_table_name, value_string, commit=False), 'insert_into_sql_table utilization_day_db_file')
+                            else:
+                                # Row-count cleanup (3650-item cap) removed; expiry is
+                                # now time-based via `license_sample -c`
 
-                    utilization_day_db_conn.commit()
+                                select_condition = "WHERE sample_date='" + str(self.sample_date) + "'"
+                                utilization_day_db_data_dic = common_sqlite3.get_sql_table_data(utilization_day_db_file, utilization_day_db_conn, utilization_day_table_name, ['issued', 'in_use', 'utilization'], select_condition)
+
+                                if utilization_day_db_data_dic:
+                                    # Replace sql table value
+                                    set_condition = "SET issued='" + str(utilization_day_table_dic['issued']) + "', in_use='" + str(utilization_day_table_dic['in_use']) + "', utilization='" + str(utilization_day_table_dic['utilization']) + "'"
+                                    where_condition = "WHERE sample_date='" + str(self.sample_date) + "'"
+                                    common_sqlite3.must_write(common_sqlite3.update_sql_table_data(utilization_day_db_file, utilization_day_db_conn, utilization_day_table_name, set_condition, where_condition, commit=False), 'update_sql_table_data utilization_day_db_file')
+                                else:
+                                    value_list = [self.sample_date, utilization_day_table_dic['issued'], utilization_day_table_dic['in_use'], utilization_day_table_dic['utilization']]
+                                    value_string = common_sqlite3.gen_sql_table_value_string(value_list)
+                                    common_sqlite3.must_write(common_sqlite3.insert_into_sql_table(utilization_day_db_file, utilization_day_db_conn, utilization_day_table_name, value_string, commit=False), 'insert_into_sql_table utilization_day_db_file')
+                    except Exception as error:
+                        failed_utilization_day_db_list.append(utilization_day_db_file)
+                        common.bprint('Failed on writing utilization_day db "' + str(utilization_day_db_file) + '".', level='Error', date_format='%Y-%m-%d %H:%M:%S')
+                        common.bprint(error, color='yellow', display_method=1, indent=11)
+
+                    # Same loud-failure contract as sample_usage_info /
+                    # sample_utilization_info: a failed commit must reach
+                    # failed_utilization_day_db_list so the final raise keeps
+                    # the child process non-zero
+                    commit_ok = False
+
+                    try:
+                        commit_ok = common_sqlite3.commit_shared(utilization_day_db_conn)
+                    except Exception as error:
+                        common.bprint('Failed to commit utilization_day db "' + str(utilization_day_db_file) + '".', level='Error', date_format='%Y-%m-%d %H:%M:%S')
+                        common.bprint(error, color='red', display_method=1, indent=11)
+
                     utilization_day_db_conn.close()
 
-        common.bprint(f'Done ({table_count} features).', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+                    if not commit_ok:
+                        failed_utilization_day_db_list.append(utilization_day_db_file)
+
+        if failed_utilization_day_db_list:
+            raise RuntimeError(f'Failed to write utilization_day db: {", ".join(failed_utilization_day_db_list)}')
+
+        common.bprint(f'Done (utilization_day: {table_count} features, {time.time() - t_start:.1f}s).', date_format='%Y-%m-%d %H:%M:%S', indent=4)
 
     def get_utilization_day_info(self, specified_license_server, specified_vendor_daemon):
         """
@@ -513,7 +640,7 @@ class Sampling:
             if license_server == specified_license_server:
                 for vendor_daemon in self.license_dic[license_server]['vendor_daemon'].keys():
                     if vendor_daemon == specified_vendor_daemon:
-                        utilization_db_file = str(common_db_path.resolve_db_path(config, 'license')) + '/license_server/' + str(license_server) + '/' + str(vendor_daemon) + '/utilization.db'
+                        utilization_db_file = str(common_db_path.resolve_db_path(config, 'license', self.cluster)) + '/license_server/' + str(license_server) + '/' + str(vendor_daemon) + '/utilization.db'
 
                         if os.path.exists(utilization_db_file):
                             (result, utilization_db_conn) = common_sqlite3.connect_db_file(utilization_db_file, mode='read')
@@ -556,16 +683,36 @@ class Sampling:
         return utilization_day_dic
 
     def sampling(self):
+        heal_since = time.time()
         # db_path is resolved per-method via common_db_path.resolve_db_path
         # (config_license.db_path if set, else config.py db_path/license)
-        # Cleanup and sampling both run in subprocesses; cleanup needs no
-        # lmstat. -c can be combined with -u/-U
-        process_list = []
+        # Cleanup runs serially first (it DELETEs + VACUUMs usage.db /
+        # utilization.db / utilization_day.db); only after it finishes do the
+        # -u / -U samplers start, otherwise cleanup and sampling write the same
+        # db files concurrently and trip "database is locked". -c can still be
+        # combined with -u / -U.
+        sampler_failures = 0
 
         if self.cleanup_sampling:
-            p = Process(target=self.cleanup_db)
-            p.start()
-            process_list.append(p)
+            common.bprint('>>> Cleaning up expired license data ...', date_format='%Y-%m-%d %H:%M:%S')
+            common.bprint('* Hint (cleanup): deletes expired rows and runs VACUUM; may take minutes.', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+            t_cleanup = time.time()
+            p_cleanup = Process(target=self.cleanup_db)
+            p_cleanup.start()
+            p_cleanup.join(timeout=600)
+
+            if p_cleanup.is_alive():
+                common.bprint(f'Cleanup process {p_cleanup.name} timed out, terminating ...', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
+                sampler_failures += 1
+                p_cleanup.terminate()
+                p_cleanup.join(timeout=10)
+            elif p_cleanup.exitcode not in (0, None):
+                common.bprint(f'Cleanup process {p_cleanup.name} exited with code {p_cleanup.exitcode}.', date_format='%Y-%m-%d %H:%M:%S', level='Error')
+                sampler_failures += 1
+
+            common.bprint(f'Done (cleanup: {time.time() - t_cleanup:.1f}s).', date_format='%Y-%m-%d %H:%M:%S', indent=4)
+
+        process_list = []
 
         if self.usage_sampling:
             p = Process(target=self.sample_usage_info)
@@ -582,8 +729,25 @@ class Sampling:
 
             if p.is_alive():
                 common.bprint(f'Sampling process {p.name} timed out, terminating ...', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
+                sampler_failures += 1
                 p.terminate()
                 p.join(timeout=10)
+            elif p.exitcode not in (0, None):
+                common.bprint(f'Sampling process {p.name} exited with code {p.exitcode}.', date_format='%Y-%m-%d %H:%M:%S', level='Error')
+                sampler_failures += 1
+
+        db_root = common_db_path.resolve_db_path(config, 'license', self.cluster) + '/license_server'
+        healed = common_sqlite3.consume_heal_markers(db_root, heal_since)
+
+        if healed > 0:
+            common.bprint(f'{healed} database file(s) were healed/quarantined during this run; see malformed_event.log.',
+                          date_format='%Y-%m-%d %H:%M:%S', level='Error')
+            sys.exit(1)
+
+        if sampler_failures > 0:
+            common.bprint(f'{sampler_failures} sampling process(es) failed; this run is incomplete.',
+                          date_format='%Y-%m-%d %H:%M:%S', level='Error')
+            sys.exit(1)
 
 
 ################
@@ -593,18 +757,19 @@ def main():
     start_time = time.time()
 
     (usage, utilization, cleanup) = read_args()
+    cluster = init_cluster_config()
 
     # Ensure db_path root is 0o1777 before Sampling.sampling() creates
     # license/ subdirs under it. For a custom db_path created on first run,
     # makedirs would otherwise leave the root at 0o755 (umask) and lock out
     # other sampler accounts from creating their own subsystem subdirs
     try:
-        license_root = common_db_path.resolve_db_path(config, 'license')
+        license_root = common_db_path.resolve_db_path(config, 'license', cluster)
         common_db_path.ensure_db_root(os.path.dirname(license_root))
     except Exception:
         pass
 
-    my_sampling = Sampling(usage, utilization, cleanup)
+    my_sampling = Sampling(usage, utilization, cleanup, cluster=cluster)
     my_sampling.sampling()
 
     elapsed = time.time() - start_time

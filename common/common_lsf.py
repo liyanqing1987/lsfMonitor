@@ -19,17 +19,114 @@ if 'LSFMONITOR_INSTALL_PATH' in os.environ:
 from common import common
 
 
-def get_command_dict(command):
+def decode_output(stdout):
+    """Decode scheduler output without failing on user-controlled bytes."""
+
+    if stdout is None:
+        return ''
+
+    if isinstance(stdout, bytes):
+        return stdout.decode('utf-8', 'replace')
+
+    return str(stdout)
+
+
+# LSF always prints English month names ("Mon Oct 26 17:46:17"), but
+# strptime("%b") follows LC_TIME; Qt sets LC_ALL from the environment when
+# QApplication starts, so under a non-English LANG the English months would
+# silently fail to parse. Map them explicitly instead (same fix as
+# jobMine/engine/util.py and common_license._parse_start_time).
+ENGLISH_MONTHS = {name: index for index, name in enumerate(
+    ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'), 1)}
+
+
+def bjobs_uf_seconds(bjobs_uf_time):
+    """Parse "Mon Oct 26 17:46:17" (no year) into epoch seconds or None.
+
+    The year is taken from today; when that lands in the future the job
+    actually started last year, so it is retried with year-1.
+    """
+
+    if (not bjobs_uf_time) or (bjobs_uf_time == 'N/A'):
+        return None
+
+    parts = str(bjobs_uf_time).split()
+
+    if len(parts) < 4:
+        return None
+
+    month = ENGLISH_MONTHS.get(parts[1][:1].upper() + parts[1][1:].lower())
+
+    if not month:
+        return None
+
+    try:
+        day = int(parts[2])
+        hour, minute, second = (int(value) for value in parts[3].split(':'))
+
+        for year in (datetime.date.today().year, datetime.date.today().year - 1):
+            seconds = datetime.datetime(year, month, day, hour, minute, second).timestamp()
+
+            if seconds <= time.time():
+                return int(seconds)
+
+        return None
+    except (ValueError, OverflowError):
+        return None
+
+
+class LsfCommandError(RuntimeError):
+    """An LSF query failed (non-zero return code) and the caller asked to be told.
+
+    Raised only when strict=True. The plain return of {} cannot carry this
+    meaning: an empty result is also what a healthy command produces for a
+    legitimately empty selection ("this user has no suspended jobs"), so a
+    caller that treats {} as failure reports a healthy cluster as broken, and
+    a caller that treats it as success misses a dead scheduler. strict makes
+    the choice explicit at the call site instead of guessing from {}.
+    """
+
+
+def command_failed(command, return_code, stderr, strict):
+    """Report a failed LSF query and either raise or return {} for the caller."""
+
+    common.bprint(f'Failed on command "{command}" (return code {return_code}).', level='Error')
+    common.bprint(decode_output(stderr).strip(), color='yellow', display_method=1, indent=11)
+
+    if strict:
+        raise LsfCommandError(f'Command "{command}" failed with return code {return_code}.')
+
+    return {}
+
+
+def get_command_dict(command, timeout=None, strict=False, rest_key=None):
     """
     Collect LSF command output message into a dict.
-    It only works with the "title <-> item" type informations.
+
+    Example: title <-> item tables.
+
+    strict: raise LsfCommandError on a non-zero return code instead of
+    returning {}, so a caller that must distinguish "failed" from "empty
+    result" does not have to guess. Default False keeps the historical
+    behaviour for readers that only display data.
+
+    rest_key: the last column may itself contain spaces (lshosts RESOURCES is
+    e.g. "(M1T volcengine rocky)"). When the header's last key equals
+    rest_key, the row is split only up to that column and the remainder is
+    kept whole; without it a plain split() would truncate the value to its
+    first token and silently drop the rest.
     """
     my_dic = {}
     key_list = []
-    (return_code, stdout, stderr) = common.run_command(command)
+    (return_code, stdout, stderr) = common.run_command(command, timeout=timeout)
+
+    if return_code != 0:
+        return command_failed(command, return_code, stderr, strict)
+
     i = -1
 
-    for line in str(stdout, 'utf-8').split('\n'):
+    for line in decode_output(stdout).split('\n'):
         line = line.strip()
 
         if line:
@@ -45,7 +142,12 @@ def get_command_dict(command):
                 for key in key_list:
                     my_dic[key] = []
             else:
-                command_info = line.split()
+                if rest_key and key_list and (key_list[-1] == rest_key):
+                    # Keep the last column intact: split at most len-1 times so
+                    # a value like "(M1T volcengine rocky)" stays whole
+                    command_info = line.split(None, len(key_list) - 1)
+                else:
+                    command_info = line.split()
 
                 if (len(command_info) < len(key_list)) and ('unavail' not in command_info):
                     common.bprint(f'For command "{command}", below info line is incomplete/unexpected.', level='Warning')
@@ -64,7 +166,7 @@ def get_command_dict(command):
     return my_dic
 
 
-def get_bqueues_info(command='bqueues -w'):
+def get_bqueues_info(command='bqueues -w', timeout=None, strict=False):
     """
     Get bqueues info with command "bqueues".
     ====
@@ -72,11 +174,11 @@ def get_bqueues_info(command='bqueues -w'):
     normal           30  Open:Active       -    -    -    -     2     0     2     0    0     0
     ====
     """
-    bqueues_dic = get_command_dict(command)
+    bqueues_dic = get_command_dict(command, timeout=timeout, strict=strict)
     return bqueues_dic
 
 
-def get_bhosts_info(command='bhosts -w'):
+def get_bhosts_info(command='bhosts -w', timeout=None, strict=False):
     """
     Get bhosts info with command "bhosts".
     ====
@@ -84,24 +186,32 @@ def get_bhosts_info(command='bhosts -w'):
     cmp01              ok              -       4    2        2    0      0        0
     ====
     """
-    bhosts_dic = get_command_dict(command)
+    bhosts_dic = get_command_dict(command, timeout=timeout, strict=strict)
     return bhosts_dic
 
 
-def get_bjobs_info(command='bjobs -u all -w'):
+def get_bjobs_info(command='bjobs -u all -w', timeout=None, strict=False):
     """
     Get bjobs info with command "bjobs".
     ====
     JOBID   USER      STAT  QUEUE      FROM_HOST   EXEC_HOST   JOB_NAME            SUBMIT_TIME
     101     liyanqing RUN   normal     cmp01       2*cmp01     Tesf for lsfMonitor Oct 26 17:43
     ====
+
+    strict: see get_command_dict. A healthy "no jobs" result (empty selection,
+    e.g. a user or status with no match) also returns {}, so only a non-zero
+    return code is a failure.
     """
     bjobs_dic = {}
     key_list = []
-    (return_code, stdout, stderr) = common.run_command(command)
+    (return_code, stdout, stderr) = common.run_command(command, timeout=timeout)
+
+    if return_code != 0:
+        return command_failed(command, return_code, stderr, strict)
+
     i = -1
 
-    for line in str(stdout, 'utf-8').split('\n'):
+    for line in decode_output(stdout).split('\n'):
         line = line.strip()
 
         if line:
@@ -130,7 +240,7 @@ def get_bjobs_info(command='bjobs -u all -w'):
     return bjobs_dic
 
 
-def get_bhosts_load_info(command='bhosts -l'):
+def get_bhosts_load_info(command='bhosts -l', timeout=None, fallback=True):
     """
     Get "CURRENT LOAD USED FOR SCHEDULING" information with command "bhosts".
     ====
@@ -140,17 +250,49 @@ def get_bhosts_load_info(command='bhosts -l'):
 
      CURRENT LOAD USED FOR SCHEDULING:
                     r15s   r1m  r15m    ut    pg    io   ls    it   tmp   swp   mem  slots
-     Total           0.0   0.0   0.0    2%   0.0     8    0 14324 1667_g 127.2_g  683_g     46
-     Reserved        0.0   0.0   0.0    0%   0.0     0    0     0    0_m    0_m  178_g      -
+     Total           0.0   0.0   0.0    2%   0.0     8    0 14324 1667G 127.2G  683G     46
+     Reserved        0.0   0.0   0.0    0%   0.0     0    0     0    0M    0M  178G      -
     ====
     """
     bhosts_load_dic = {}
     load_info_mark = False
     hostname = ''
     head_list = []
-    (return_code, stdout, stderr) = common.run_command(command)
+    (return_code, stdout, stderr) = common.run_command(command, timeout=timeout)
 
-    for line in str(stdout, 'utf-8').split('\n'):
+    if return_code != 0:
+        # bhosts -l failed (mbatchd dead / timeout, or a single unknown host
+        # for the per-host detail query). An empty dict would render every host
+        # as saMem=0 and flag them all red, so for a whole-cluster query rebuild
+        # from lsload. A per-host query passes fallback=False: rebuilding the
+        # whole cluster there would hand cmd_host_detail a payload for hosts it
+        # never asked about, so it must stay empty.
+        common.bprint(f'Failed on command "{command}" (return code {return_code}).', level='Error')
+        common.bprint(decode_output(stderr).strip(), color='yellow', display_method=1, indent=11)
+
+        if not fallback:
+            return bhosts_load_dic
+
+        lsload_dic = get_lsload_info(timeout=timeout)
+
+        if not (lsload_dic and 'HOST_NAME' in lsload_dic):
+            # Both commands failed. Returning the empty dict here is exactly the
+            # "every host saMem=0, all red" outcome the rebuild above exists to
+            # prevent, so mark the failure: the GUI keeps its previous cache
+            # when it sees the marker instead of overwriting it with the failure.
+            common.bprint('Both "bhosts -l" and the lsload fallback failed; keeping the previous load data.',
+                          level='Error')
+
+            return {'_fetch_failed': True}
+
+        for name in lsload_dic['HOST_NAME']:
+            bhosts_load_dic.setdefault(name, {})
+
+        _patch_bhosts_load_from_lsload(bhosts_load_dic, list(bhosts_load_dic), lsload_dic)
+
+        return bhosts_load_dic
+
+    for line in decode_output(stdout).split('\n'):
         line = line.strip()
 
         if re.match(r'^\s*HOST\s+(.+?)\s*$', line):
@@ -200,7 +342,7 @@ def get_bhosts_load_info(command='bhosts -l'):
     if outlier_hosts:
         common.bprint(f'bhosts -l ut sanity check failed on {len(outlier_hosts)} host(s), likely column misalignment; using lsload for those hosts only.', level='Warning')
 
-        lsload_dic = get_lsload_info()
+        lsload_dic = get_lsload_info(timeout=timeout)
 
         _patch_bhosts_load_from_lsload(bhosts_load_dic, outlier_hosts, lsload_dic)
 
@@ -280,31 +422,32 @@ def _patch_bhosts_load_from_lsload(bhosts_load_dic, hosts, lsload_dic):
             bhosts_load_dic[host]['Fallback'] = True
 
 
-def get_lshosts_info(command='lshosts -w'):
+def get_lshosts_info(command='lshosts -w', timeout=None, strict=False):
     """
     Get lshosts info with command "lshosts".
     ====
     HOST_NAME                     type       model           cpuf     ncpus maxmem maxswp server RESOURCES
-    cmp01                         X86_64     Intel_Platinum  15.0     4     1.7_g   1.9_g   Yes    (mg)
+    cmp01                         X86_64     Intel_Platinum  15.0     4     1.7G   1.9G   Yes    (mg)
     ====
     """
-    lshosts_dic = get_command_dict(command)
+    # RESOURCES is last and may contain spaces, e.g. "(M1T volcengine rocky)"
+    lshosts_dic = get_command_dict(command, timeout=timeout, strict=strict, rest_key='RESOURCES')
     return lshosts_dic
 
 
-def get_lsload_info(command='lsload -l'):
+def get_lsload_info(command='lsload -l', timeout=None, strict=False):
     """
     Get lsload info with command "lsload".
     ====
     HOST_NAME               status  r15s   r1m  r15m   ut    pg    ls    it   tmp    swp   mem
-    cmp01                 ok      0.7    0.3  0.2    5%    0.0   1     0    7391_m  1.9_g  931_m
+    cmp01                 ok      0.7    0.3  0.2    5%    0.0   1     0    7391M  1.9G  931M
     ====
     """
-    lsload_dic = get_command_dict(command)
+    lsload_dic = get_command_dict(command, timeout=timeout, strict=strict)
     return lsload_dic
 
 
-def get_busers_info(command='busers all'):
+def get_busers_info(command='busers all', timeout=None, strict=False):
     """
     Get busers info with command "busers".
     ====
@@ -312,11 +455,11 @@ def get_busers_info(command='busers all'):
     liyanqing           -       -    2       0       2    0      0        0
     ====
     """
-    busers_dic = get_command_dict(command)
+    busers_dic = get_command_dict(command, timeout=timeout, strict=strict)
     return busers_dic
 
 
-def get_lsid_info(command='lsid'):
+def get_lsid_info(command='lsid', timeout=None):
     """
     Get "tool/tool_version/cluster/master" info with command "lsid".
     """
@@ -324,9 +467,9 @@ def get_lsid_info(command='lsid'):
     tool_version = ''
     cluster = ''
     master = ''
-    (return_code, stdout, stderr) = common.run_command(command)
+    (return_code, stdout, stderr) = common.run_command(command, timeout=timeout)
 
-    for line in str(stdout, 'utf-8').split('\n'):
+    for line in decode_output(stdout).split('\n'):
         line = line.strip()
 
         if re.match(r'^\s*My\s+cluster\s+name\s+is\s+(\S+)\s*$', line):
@@ -350,22 +493,47 @@ def get_lsid_info(command='lsid'):
     return tool, tool_version, cluster, master
 
 
-def get_bjobs_uf_info(command='bjobs -u all -UF', get_lsid_info_command='lsid'):
+def get_bjobs_uf_info(command='bjobs -u all -UF', get_lsid_info_command='lsid', pre_stdout=None, stream=False, timeout=None, strict=False):
     """
     Get job information with command "bjobs".
+
+    pre_stdout: optional pre-fetched stdout (bytes) for the command. When
+    provided, the parser reuses it instead of running the command again —
+    used by callers that already batch-fetched several bjobs outputs in
+    parallel (e.g. ANALYZE user report) to avoid running bjobs twice.
+
+    stream: parse stdout line by line instead of buffering the full output.
+    Use it for unbounded dumps such as "bjobs -u all -d -UF"; ignored when
+    pre_stdout is given.
+
+    strict: raise RuntimeError when the command itself failed (non-zero rc),
+    so a failed read can never be mistaken for a legitimate empty result.
+    An empty cluster (rc=0, no Job lines) still returns {} — samplers must
+    treat that as "nothing to write", not as a failure.
     """
-    (tool, tool_version, cluster, master) = get_lsid_info(get_lsid_info_command)
+    (tool, tool_version, cluster, master) = get_lsid_info(get_lsid_info_command, timeout=timeout)
     my_dic = {}
 
+    if not tool:
+        # lsid failed, so the scheduler type is unknown. Returning {} here
+        # would bypass every strict rc check below and turn a dead scheduler
+        # into "zero jobs"; the caller explicitly asked to be told.
+        common.bprint(f'Command "{get_lsid_info_command}" failed, cannot determine scheduler type.', level='Warning')
+
+        if strict:
+            raise LsfCommandError(f'Command "{get_lsid_info_command}" failed, cannot query jobs.')
+
+        return my_dic
+
     if (tool == 'LSF') or (tool == 'volclava'):
-        my_dic = get_lsf_bjobs_uf_info(command)
+        my_dic = get_lsf_bjobs_uf_info(command, pre_stdout=pre_stdout, stream=stream, timeout=timeout, strict=strict)
     elif tool == 'openlava':
-        my_dic = get_openlava_bjobs_uf_info(command)
+        my_dic = get_openlava_bjobs_uf_info(command, pre_stdout=pre_stdout, stream=stream, timeout=timeout, strict=strict)
 
     return my_dic
 
 
-def get_lsf_bjobs_uf_info(command='bjobs -u all -UF', get_lsf_unit_for_limits_command='badmin showconf mbd all'):
+def get_lsf_bjobs_uf_info(command='bjobs -u all -UF', get_lsf_unit_for_limits_command='badmin showconf mbd', pre_stdout=None, stream=False, timeout=None, strict=False):
     """
     Get job info with command "bjobs".
     ====
@@ -388,19 +556,26 @@ def get_lsf_bjobs_uf_info(command='bjobs -u all -UF', get_lsf_unit_for_limits_co
      Effective: select[type == local] order[r15s:pg] rusage[mem=123.00] span[hosts=1]
     ====
     """
-    job_compile_dic = {'job_compile': re.compile(r'.*Job <([0-9]+(\[[0-9]+\])?)>.*'),
+    # The loop below guards each regex with a cheap substring test. Every
+    # guard MUST remain a necessary condition of its regex: when widening a
+    # regex to accept a new line format, update its guard in the same edit,
+    # otherwise valid lines are silently skipped
+    job_compile_dic = {'job_compile': re.compile(r'^Job <([0-9]+(\[[0-9]+\])?)>,'),
                        'job_name_compile': re.compile(r'.*Job Name <([^>]+)>.*'),
                        'user_compile': re.compile(r'.*User <([^>]+)>.*'),
                        'project_compile': re.compile(r'.*Project <([^>]+)>.*'),
                        'status_compile': re.compile(r'.*Status <([A-Z]+)>*'),
                        'queue_compile': re.compile(r'.*Queue <([^>]+)>.*'),
-                       'interactive_mode_compile': re.compile(r'.*Interactive pseudo-terminal shell mode.*'),
+                       'interactive_mode_compile': re.compile(r'.*,\s*Interactive(?: pseudo-terminal(?: shell)?)? mode\s*,.*'),
                        'command_compile': re.compile(r'.*Command <(.+?\S|.+?\s>)>?(?:,\s*[A-Z][^<>]*<|$)'),
                        'job_description_compile': re.compile(r'.*Job Description <([^>]+)>.*'),
                        'submitted_from_compile': re.compile(r'(.*): Submitted from host <([^>]+)>.*'),
                        'cwd_compile': re.compile(r'.*CWD <([^>]+)>.*'),
                        'processors_requested_compile': re.compile(r'.* (\d+) Task\(s\).*'),
-                       'requested_resources_compile': re.compile(r'.*Requested Resources <([^>]+)>'),
+                       # Stop at the field's own closing '>' (end of line, ';', or the
+                       # next ", <Field> <"): select[mem>20000] contains '>' inside the
+                       # brackets, so [^>]+ would truncate it to "select[mem"
+                       'requested_resources_compile': re.compile(r'.*Requested Resources <(.+?)>(?:;?\s*$|,\s*[A-Z][^<>]*<)'),
                        'span_hosts_compile': re.compile(r'.*Requested Resources <.*span\[hosts=([1-9][0-9]*).*>.*'),
                        'rusage_mem_compile': re.compile(r'.*Requested Resources <.*rusage\s*\[.*mem=([1-9][0-9]*).*>.*'),
                        'specified_hosts_compile': re.compile(r'.*Specified Hosts <([^>]+)>.*'),
@@ -423,18 +598,47 @@ def get_lsf_bjobs_uf_info(command='bjobs -u all -UF', get_lsf_unit_for_limits_co
     job = ''
     run_limit_mark = False
     pending_mark = False
-    lsf_unit_for_limits = get_lsf_unit_for_limits(get_lsf_unit_for_limits_command)
-    (return_code, stdout, stderr) = common.run_command(command)
+    lsf_unit_for_limits = get_lsf_unit_for_limits(get_lsf_unit_for_limits_command, timeout=timeout)
 
-    for line in stdout.decode('utf-8', 'ignore').split('\n'):
+    stream_rc = []
+
+    if pre_stdout is not None:
+        line_iter = decode_output(pre_stdout).split('\n')
+    elif stream:
+        line_iter = common.run_command_stream(command, on_exit=stream_rc.append)
+    else:
+        (return_code, stdout, stderr) = common.run_command(command, timeout=timeout)
+
+        if return_code not in (0, None):
+            common.bprint(f'Failed on command "{command}" (return code {return_code}).', level='Error')
+
+            if strict:
+                raise LsfCommandError(f'{command} failed with return code {return_code}.')
+
+            return {}
+
+        line_iter = decode_output(stdout).split('\n')
+
+    for line in line_iter:
         line = line.strip()
 
         if line:
-            if job_compile_dic['job_compile'].match(line):
-                if re.match(r'Job <' + re.escape(str(job)) + r'> is not found', line):
-                    continue
+            # Cheap substring guards in front of each regex: this chain runs on
+            # every output line (16M+ on a large cluster), and a failed `in`
+            # test costs far less than a failed regex match. Each guard mirrors
+            # its regex below — keep them in sync (see the note above the dict)
+            # "Job <N> is not found" has no comma after the id, so the anchored
+            # job_compile never matches it — it must be skipped here, before
+            # the else branch would append it to the previous job's job_info.
+            # The match() re-check keeps a real header whose Job Name/Command
+            # happens to contain " is not found" from being skipped.
+            if (line.startswith('Job <') and ' is not found' in line
+                    and not job_compile_dic['job_compile'].match(line)):
+                continue
 
+            if line.startswith('Job <') and job_compile_dic['job_compile'].match(line):
                 my_match = job_compile_dic['job_compile'].match(line)
+
                 job = my_match.group(1)
 
                 # Initialization for my_dic[job]
@@ -501,7 +705,7 @@ def get_lsf_bjobs_uf_info(command='bjobs -u all -UF', get_lsf_unit_for_limits_co
                 if job_compile_dic['command_compile'].match(line):
                     my_match = job_compile_dic['command_compile'].match(line)
                     my_dic[job]['command'] = my_match.group(1)
-            elif job_compile_dic['submitted_from_compile'].match(line):
+            elif ('Submitted from host <' in line) and job_compile_dic['submitted_from_compile'].match(line):
                 my_match = job_compile_dic['submitted_from_compile'].match(line)
                 my_dic[job]['submitted_time'] = my_match.group(1)
                 my_dic[job]['submitted_from'] = my_match.group(2)
@@ -539,15 +743,14 @@ def get_lsf_bjobs_uf_info(command='bjobs -u all -UF', get_lsf_unit_for_limits_co
                 if job_compile_dic['specified_hosts_compile'].match(line):
                     my_match = job_compile_dic['specified_hosts_compile'].match(line)
                     my_dic[job]['specified_hosts'] = my_match.group(1)
-            elif job_compile_dic['started_on_compile'].match(line):
+            elif (('Started' in line) or ('started' in line) or ('Dispatched' in line) or ('dispatched' in line)) and job_compile_dic['started_on_compile'].match(line):
                 my_match = job_compile_dic['started_on_compile'].match(line)
                 my_dic[job]['started_time'] = my_match.group(1)
                 started_host = my_match.group(4)
-                started_host = re.sub(r'<', '', started_host)
-                started_host = re.sub(r'>', '', started_host)
+                started_host = started_host.replace('<', '').replace('>', '')
                 started_host = re.sub(r'\d+\*', '', started_host)
                 my_dic[job]['started_on'] = started_host
-            elif job_compile_dic['resource_usage_collected_compile'].match(line):
+            elif ('Resource usage collected' in line) and job_compile_dic['resource_usage_collected_compile'].match(line):
                 if job_compile_dic['cpu_time_compile'].match(line):
                     my_match = job_compile_dic['cpu_time_compile'].match(line)
                     my_dic[job]['cpu_time'] = my_match.group(1)
@@ -590,17 +793,25 @@ def get_lsf_bjobs_uf_info(command='bjobs -u all -UF', get_lsf_unit_for_limits_co
                     my_match = job_compile_dic['pids_compile'].findall(line)
                     my_string = ' '.join(my_match)
                     my_dic[job]['pids'] = my_string.split()
-            elif job_compile_dic['finished_time_compile'].match(line):
+            elif (('Done successfully' in line) or ('Exited' in line) or ('Termination request issued' in line)) and job_compile_dic['finished_time_compile'].match(line):
                 my_match = job_compile_dic['finished_time_compile'].match(line)
                 my_dic[job]['finished_time'] = my_match.group(1)
 
                 if job_compile_dic['exit_code_compile'].match(line):
                     my_match = job_compile_dic['exit_code_compile'].match(line)
                     my_dic[job]['exit_code'] = my_match.group(1)
-            elif job_compile_dic['term_signal_compile'].match(line):
+
+                # DONE/EXIT jobs print CPU time on the finished line itself
+                # ("... Done successfully. The CPU time used is 482.7 seconds."),
+                # not under "Resource usage collected" (that section is RUN-only).
+                # Without this the cpu_time column is empty for every finished job.
+                if job_compile_dic['cpu_time_compile'].match(line):
+                    my_match = job_compile_dic['cpu_time_compile'].match(line)
+                    my_dic[job]['cpu_time'] = my_match.group(1)
+            elif ('TERM_' in line) and job_compile_dic['term_signal_compile'].match(line):
                 my_match = job_compile_dic['term_signal_compile'].match(line)
                 my_dic[job]['term_signal'] = my_match.group(1)
-            elif job_compile_dic['max_mem_compile'].match(line):
+            elif ('MAX MEM:' in line) and job_compile_dic['max_mem_compile'].match(line):
                 my_match = job_compile_dic['max_mem_compile'].match(line)
                 my_dic[job]['max_mem'] = my_match.group(1)
                 unit = my_match.group(3)
@@ -627,7 +838,7 @@ def get_lsf_bjobs_uf_info(command='bjobs -u all -UF', get_lsf_unit_for_limits_co
                     my_dic[job]['avg_mem'] = round(float(my_dic[job]['avg_mem']) * 1024, 1)
                 elif unit == 'Tbytes':
                     my_dic[job]['avg_mem'] = round(float(my_dic[job]['avg_mem']) * 1024 * 1024, 1)
-            elif job and (not my_dic[job]['rusage_mem']) and job_compile_dic['effective_rusage_mem_compile'].match(line):
+            elif job and (not my_dic[job]['rusage_mem']) and ('Effective:' in line) and job_compile_dic['effective_rusage_mem_compile'].match(line):
                 my_match = job_compile_dic['effective_rusage_mem_compile'].match(line)
                 my_dic[job]['rusage_mem'] = my_match.group(1)
 
@@ -663,10 +874,20 @@ def get_lsf_bjobs_uf_info(command='bjobs -u all -UF', get_lsf_unit_for_limits_co
             run_limit_mark = False
             pending_mark = False
 
+    # In stream mode the exit code only arrives after stdout is drained; a
+    # non-zero rc means the dump failed mid-way and my_dic is incomplete
+    if stream_rc and stream_rc[0] not in (0, None):
+        common.bprint(f'Failed on command "{command}" (return code {stream_rc[0]}).', level='Error')
+
+        if strict:
+            raise LsfCommandError(f'{command} failed with return code {stream_rc[0]}.')
+
+        return {}
+
     return my_dic
 
 
-def get_openlava_bjobs_uf_info(command='bjobs -u all -UF'):
+def get_openlava_bjobs_uf_info(command='bjobs -u all -UF', pre_stdout=None, stream=False, timeout=None, strict=False):
     """
     Get job info with command "bjobs".
     ====
@@ -688,19 +909,25 @@ def get_openlava_bjobs_uf_info(command='bjobs -u all -UF'):
      Effective: rusage[mem=123]
     ====
     """
-    job_compile_dic = {'job_compile': re.compile(r'.*Job <([0-9]+(\[[0-9]+\])?)>.*'),
+    # The loop below guards each regex with a cheap substring test. Every
+    # guard MUST remain a necessary condition of its regex: when widening a
+    # regex to accept a new line format, update its guard in the same edit,
+    # otherwise valid lines are silently skipped
+    job_compile_dic = {'job_compile': re.compile(r'^Job <([0-9]+(\[[0-9]+\])?)>,'),
                        'job_name_compile': re.compile(r'.*Job Name <([^>]+)>.*'),
                        'user_compile': re.compile(r'.*User <([^>]+)>.*'),
                        'project_compile': re.compile(r'.*Project <([^>]+)>.*'),
                        'status_compile': re.compile(r'.*Status <([A-Z]+)>*'),
                        'queue_compile': re.compile(r'.*Queue <([^>]+)>.*'),
-                       'interactive_mode_compile': re.compile(r'.*Interactive pseudo-terminal shell mode.*'),
+                       'interactive_mode_compile': re.compile(r'.*,\s*Interactive(?: pseudo-terminal(?: shell)?)? mode\s*,.*'),
                        'command_compile': re.compile(r'.*Command <(.+?\S|.+?\s>)>?(?:,\s*[A-Z][^<>]*<|$)'),
                        'job_description_compile': re.compile(r'.*Job Description <([^>]+)>.*'),
                        'submitted_from_compile': re.compile(r'(.*): Submitted from host <([^>]+)>.*'),
                        'cwd_compile': re.compile(r'.*CWD <([^>]+)>.*'),
                        'processors_requested_compile': re.compile(r'.* ([1-9][0-9]*) Processors Requested.*'),
-                       'requested_resources_compile': re.compile(r'.*Requested Resources <([^>]+)>'),
+                       # Same field-boundary rule as the LSF parser above: keep '>' and
+                       # '<' that belong to select[...] expressions
+                       'requested_resources_compile': re.compile(r'.*Requested Resources <(.+?)>(?:;?\s*$|,\s*[A-Z][^<>]*<)'),
                        'span_hosts_compile': re.compile(r'.*Requested Resources <.*span\[hosts=([1-9][0-9]*).*>.*'),
                        'rusage_mem_compile': re.compile(r'.*Requested Resources <.*rusage\s*\[.*mem=([1-9][0-9]*).*>.*'),
                        'specified_hosts_compile': re.compile(r'.*Specified Hosts <([^>]+)>.*'),
@@ -720,18 +947,44 @@ def get_openlava_bjobs_uf_info(command='bjobs -u all -UF'):
     my_dic = {}
     job = ''
     pending_mark = False
-    lsf_unit_for_limits = get_lsf_unit_for_limits()
-    (return_code, stdout, stderr) = common.run_command(command)
+    lsf_unit_for_limits = get_lsf_unit_for_limits(timeout=timeout)
 
-    for line in str(stdout, 'utf-8').split('\n'):
+    stream_rc = []
+
+    if pre_stdout is not None:
+        line_iter = decode_output(pre_stdout).split('\n')
+    elif stream:
+        line_iter = common.run_command_stream(command, on_exit=stream_rc.append)
+    else:
+        (return_code, stdout, stderr) = common.run_command(command, timeout=timeout)
+
+        if return_code not in (0, None):
+            common.bprint(f'Failed on command "{command}" (return code {return_code}).', level='Error')
+
+            if strict:
+                raise LsfCommandError(f'{command} failed with return code {return_code}.')
+
+            return {}
+
+        line_iter = decode_output(stdout).split('\n')
+
+    for line in line_iter:
         line = line.strip()
 
         if line:
-            if job_compile_dic['job_compile'].match(line):
-                if re.match(r'Job <' + re.escape(str(job)) + r'> is not found', line):
-                    continue
+            # Each guard mirrors its regex below — keep them in sync (see the
+            # note above the dict). "Job <N> is not found" has no comma after
+            # the id so the anchored job_compile never matches it — skip it
+            # here, before the else branch appends it to the previous job.
+            # The match() re-check keeps a real header whose Job Name/Command
+            # happens to contain " is not found" from being skipped.
+            if (line.startswith('Job <') and ' is not found' in line
+                    and not job_compile_dic['job_compile'].match(line)):
+                continue
 
+            if line.startswith('Job <') and job_compile_dic['job_compile'].match(line):
                 my_match = job_compile_dic['job_compile'].match(line)
+
                 job = my_match.group(1)
 
                 # Initialization for my_dic[job]
@@ -798,7 +1051,7 @@ def get_openlava_bjobs_uf_info(command='bjobs -u all -UF'):
                 if job_compile_dic['command_compile'].match(line):
                     my_match = job_compile_dic['command_compile'].match(line)
                     my_dic[job]['command'] = my_match.group(1)
-            elif job_compile_dic['submitted_from_compile'].match(line):
+            elif ('Submitted from host <' in line) and job_compile_dic['submitted_from_compile'].match(line):
                 my_match = job_compile_dic['submitted_from_compile'].match(line)
                 my_dic[job]['submitted_time'] = my_match.group(1)
                 my_dic[job]['submitted_from'] = my_match.group(2)
@@ -836,15 +1089,14 @@ def get_openlava_bjobs_uf_info(command='bjobs -u all -UF'):
                 if job_compile_dic['specified_hosts_compile'].match(line):
                     my_match = job_compile_dic['specified_hosts_compile'].match(line)
                     my_dic[job]['specified_hosts'] = my_match.group(1)
-            elif job_compile_dic['started_on_compile'].match(line):
+            elif (('Started' in line) or ('started' in line) or ('Dispatched' in line) or ('dispatched' in line)) and job_compile_dic['started_on_compile'].match(line):
                 my_match = job_compile_dic['started_on_compile'].match(line)
                 my_dic[job]['started_time'] = my_match.group(1)
                 started_host = my_match.group(4)
-                started_host = re.sub(r'<', '', started_host)
-                started_host = re.sub(r'>', '', started_host)
+                started_host = started_host.replace('<', '').replace('>', '')
                 started_host = re.sub(r'\d+\*', '', started_host)
                 my_dic[job]['started_on'] = started_host
-            elif job_compile_dic['resource_usage_collected_compile'].match(line):
+            elif ('Resource usage collected' in line) and job_compile_dic['resource_usage_collected_compile'].match(line):
                 if job_compile_dic['cpu_time_compile'].match(line):
                     my_match = job_compile_dic['cpu_time_compile'].match(line)
                     my_dic[job]['cpu_time'] = my_match.group(1)
@@ -887,17 +1139,25 @@ def get_openlava_bjobs_uf_info(command='bjobs -u all -UF'):
                     my_match = job_compile_dic['pids_compile'].findall(line)
                     my_string = ' '.join(my_match)
                     my_dic[job]['pids'] = my_string.split()
-            elif job_compile_dic['finished_time_compile'].match(line):
+            elif (('Done successfully' in line) or ('Exited' in line) or ('Termination request issued' in line)) and job_compile_dic['finished_time_compile'].match(line):
                 my_match = job_compile_dic['finished_time_compile'].match(line)
                 my_dic[job]['finished_time'] = my_match.group(1)
 
                 if job_compile_dic['exit_code_compile'].match(line):
                     my_match = job_compile_dic['exit_code_compile'].match(line)
                     my_dic[job]['exit_code'] = my_match.group(1)
-            elif job_compile_dic['term_signal_compile'].match(line):
+
+                # DONE/EXIT jobs print CPU time on the finished line itself
+                # ("... Done successfully. The CPU time used is 482.7 seconds."),
+                # not under "Resource usage collected" (that section is RUN-only).
+                # Without this the cpu_time column is empty for every finished job.
+                if job_compile_dic['cpu_time_compile'].match(line):
+                    my_match = job_compile_dic['cpu_time_compile'].match(line)
+                    my_dic[job]['cpu_time'] = my_match.group(1)
+            elif ('TERM_' in line) and job_compile_dic['term_signal_compile'].match(line):
                 my_match = job_compile_dic['term_signal_compile'].match(line)
                 my_dic[job]['term_signal'] = my_match.group(1)
-            elif job_compile_dic['max_mem_compile'].match(line):
+            elif ('MAX MEM:' in line) and job_compile_dic['max_mem_compile'].match(line):
                 my_match = job_compile_dic['max_mem_compile'].match(line)
                 my_dic[job]['max_mem'] = my_match.group(1)
                 unit = my_match.group(3)
@@ -938,15 +1198,23 @@ def get_openlava_bjobs_uf_info(command='bjobs -u all -UF'):
             else:
                 my_dic[job]['job_info'] = line
 
+    if stream_rc and stream_rc[0] not in (0, None):
+        common.bprint(f'Failed on command "{command}" (return code {stream_rc[0]}).', level='Error')
+
+        if strict:
+            raise LsfCommandError(f'{command} failed with return code {stream_rc[0]}.')
+
+        return {}
+
     return my_dic
 
 
-def get_host_list(command='bhosts -w'):
+def get_host_list(command='bhosts -w', timeout=None, strict=False):
     """
     Get host list with command "bhosts".
     """
     host_list = []
-    bhosts_dic = get_bhosts_info(command)
+    bhosts_dic = get_bhosts_info(command, timeout=timeout, strict=strict)
 
     if 'HOST_NAME' in bhosts_dic:
         host_list = bhosts_dic['HOST_NAME']
@@ -978,7 +1246,7 @@ def get_exec_host_list(exec_host_string):
     return host_list
 
 
-def get_bmgroup_info(command='bmgroup -w -r'):
+def get_bmgroup_info(command='bmgroup -w -r', timeout=None, strict=False):
     """
     Get host group members with command "bmgroup".
     ====
@@ -994,9 +1262,12 @@ def get_bmgroup_info(command='bmgroup -w -r'):
     group_name_compile = re.compile(r'^\s*GROUP_NAME\s+HOSTS.*$')
     line_compile = re.compile(r'\s*(\S+)\s+(.+?)\s*(\(.*\))?\s*$')
     mark = False
-    (return_code, stdout, stderr) = common.run_command(command)
+    (return_code, stdout, stderr) = common.run_command(command, timeout=timeout)
 
-    for line in str(stdout, 'utf-8').split('\n'):
+    if return_code != 0:
+        return command_failed(command, return_code, stderr, strict)
+
+    for line in decode_output(stdout).split('\n'):
         line = line.strip()
 
         if mark and line_compile.match(line):
@@ -1011,7 +1282,7 @@ def get_bmgroup_info(command='bmgroup -w -r'):
     return bmgroup_dic
 
 
-def get_queue_host_info(command='bqueues -l', get_hosts_list_command='bhosts -w', get_bmgroup_info_command='bmgroup -w -r'):
+def get_queue_host_info(command='bqueues -l', get_hosts_list_command='bhosts -w', get_bmgroup_info_command='bmgroup -w -r', timeout=None, strict=False):
     """
     Get host info of specified queues with command "bqueues/bmgroup".
     """
@@ -1020,10 +1291,14 @@ def get_queue_host_info(command='bqueues -l', get_hosts_list_command='bhosts -w'
     hosts_compile = re.compile(r'^HOSTS:\s*(.*?)\s*$')
     hosts_all_compile = re.compile(r'\ball\b')
     queue = ''
-    (return_code, stdout, stderr) = common.run_command(command)
-    bmgroup_dic = get_bmgroup_info(get_bmgroup_info_command)
+    (return_code, stdout, stderr) = common.run_command(command, timeout=timeout)
 
-    for line in str(stdout, 'utf-8').split('\n'):
+    if return_code != 0:
+        return command_failed(command, return_code, stderr, strict)
+
+    bmgroup_dic = get_bmgroup_info(get_bmgroup_info_command, timeout=timeout, strict=strict)
+
+    for line in decode_output(stdout).split('\n'):
         line = line.strip()
 
         if queue_compile.match(line):
@@ -1036,7 +1311,7 @@ def get_queue_host_info(command='bqueues -l', get_hosts_list_command='bhosts -w'
             hosts_string = my_match.group(1)
 
             if hosts_all_compile.search(hosts_string):
-                queue_host_dic[queue] = get_host_list(get_hosts_list_command)
+                queue_host_dic[queue] = get_host_list(get_hosts_list_command, timeout=timeout, strict=strict)
             else:
                 queue_host_dic.setdefault(queue, [])
                 hosts_list = hosts_string.split()
@@ -1065,15 +1340,19 @@ def get_queue_host_info(command='bqueues -l', get_hosts_list_command='bhosts -w'
                     else:
                         queue_host_dic[queue].append(hosts)
 
+    # HOSTS may reference overlapping host groups; keep one entry per host
+    for queue in queue_host_dic:
+        queue_host_dic[queue] = list(dict.fromkeys(queue_host_dic[queue]))
+
     return queue_host_dic
 
 
-def get_host_queue_info(command='bqueues -l', get_hosts_list_command='bhosts -w', get_bmgroup_info_command='bmgroup -w -r'):
+def get_host_queue_info(command='bqueues -l', get_hosts_list_command='bhosts -w', get_bmgroup_info_command='bmgroup -w -r', timeout=None):
     """
     Get queue info of specified hosts with command "bqueues/bmgroup".
     """
     host_queue_dic = {}
-    queue_host_dic = get_queue_host_info(command, get_hosts_list_command, get_bmgroup_info_command)
+    queue_host_dic = get_queue_host_info(command, get_hosts_list_command, get_bmgroup_info_command, timeout=timeout)
     queue_list = list(queue_host_dic.keys())
 
     for queue in queue_list:
@@ -1088,14 +1367,14 @@ def get_host_queue_info(command='bqueues -l', get_hosts_list_command='bhosts -w'
     return host_queue_dic
 
 
-def get_host_group_info(get_bmgroup_info_command='bmgroup -w -r'):
+def get_host_group_info(get_bmgroup_info_command='bmgroup -w -r', timeout=None):
     """Get host group info of specified hosts with command "bmgroup".
 
     Returns a reverse mapping {host: [group1, group2, ...]} built from
     get_bmgroup_info(). A host may belong to multiple host groups.
     """
     host_group_dic = {}
-    bmgroup_dic = get_bmgroup_info(get_bmgroup_info_command)
+    bmgroup_dic = get_bmgroup_info(get_bmgroup_info_command, timeout=timeout)
     group_list = list(bmgroup_dic.keys())
 
     for group in group_list:
@@ -1110,20 +1389,27 @@ def get_host_group_info(get_bmgroup_info_command='bmgroup -w -r'):
     return host_group_dic
 
 
-def get_lsf_unit_for_limits(command='badmin showconf mbd all'):
+def get_lsf_unit_for_limits(command='badmin showconf mbd', timeout=None):
     """
     Get the LSF_UNIT_FOR_LIMITS setting, it could be KB/MB/GB/TB.
-    Try "badmin showconf mbd all" first, fall back to reading lsf.conf via
-    $LSF_ENVDIR / $LSF_CONFDIR.
-    LSF default is MB, volclava/openlava default is KB.
+    Try "badmin showconf mbd" first, fall back to reading lsf.conf via
+    $LSF_ENVDIR / $LSF_CONFDIR, then fall back to the scheduler-type default.
+
+    "mbd all" is rejected by volclava's badmin (it only takes operands after
+    the "sbd" subcommand), so the portable form is plain "badmin showconf
+    mbd"; LSF accepts it and returns the same output.
+
+    Vendor defaults differ: LSF and volclava default to MB, openlava to KB.
+    When lsid also fails the scheduler is unusable, so MB is used: it matches
+    predict.py's fallback and every site here configures MB anyway.
     """
     unit_map = {'K': 'KB', 'M': 'MB', 'G': 'GB', 'T': 'TB',
                 'KB': 'KB', 'MB': 'MB', 'GB': 'GB', 'TB': 'TB'}
 
     # Try badmin command (works in LSF)
-    (return_code, stdout, stderr) = common.run_command(command)
+    (return_code, stdout, stderr) = common.run_command(command, timeout=timeout)
 
-    for line in str(stdout, 'utf-8').split('\n'):
+    for line in decode_output(stdout).split('\n'):
         line = line.strip()
 
         if re.match(r'^\s*LSF_UNIT_FOR_LIMITS\s*=\s*(\S+)\s*$', line):
@@ -1157,13 +1443,15 @@ def get_lsf_unit_for_limits(command='badmin showconf mbd all'):
         except Exception:
             pass
 
-    # Default: LSF=MB, but if we can't determine, use KB (safer for volclava/openlava)
-    (tool, tool_version, cluster, master) = get_lsid_info()
+    # Fall back to the scheduler-type default. openlava ships KB; anything
+    # else (LSF, volclava, or an empty tool when lsid failed) takes MB, which
+    # matches predict.py's fallback and the MB every site here configures.
+    (tool, tool_version, cluster, master) = get_lsid_info(timeout=timeout)
 
-    if tool == 'LSF':
-        return 'MB'
-    else:
+    if tool == 'openlava':
         return 'KB'
+
+    return 'MB'
 
 
 def switch_bjobs_uf_time(bjobs_uf_time, format=''):
@@ -1174,30 +1462,10 @@ def switch_bjobs_uf_time(bjobs_uf_time, format=''):
     new_bjobs_uf_time = bjobs_uf_time
 
     if bjobs_uf_time and (bjobs_uf_time != 'N/A'):
-        # Switch bjobs_uf_time to start_seconds
-        current_year = datetime.date.today().year
-        bjobs_uf_time_list = bjobs_uf_time.split()
+        start_seconds = bjobs_uf_seconds(bjobs_uf_time)
 
-        current_seconds = time.time()
-
-        if len(bjobs_uf_time_list) < 4:
+        if start_seconds is None:
             return new_bjobs_uf_time
-
-        bjobs_uf_time_with_year = str(current_year) + ' ' + str(bjobs_uf_time_list[1]) + ' ' + str(bjobs_uf_time_list[2]) + ' ' + str(bjobs_uf_time_list[3])
-
-        try:
-            start_seconds = time.mktime(time.strptime(bjobs_uf_time_with_year, '%Y %b %d %H:%M:%S'))
-        except Exception:
-            return new_bjobs_uf_time
-
-        if int(start_seconds) > int(current_seconds):
-            current_year = int(datetime.date.today().year) - 1
-            bjobs_uf_time_with_year = str(current_year) + ' ' + str(bjobs_uf_time_list[1]) + ' ' + str(bjobs_uf_time_list[2]) + ' ' + str(bjobs_uf_time_list[3])
-
-            try:
-                start_seconds = time.mktime(time.strptime(bjobs_uf_time_with_year, '%Y %b %d %H:%M:%S'))
-            except Exception:
-                return new_bjobs_uf_time
 
         # Switch start_seconds to expected time format
         new_bjobs_uf_time = time.strftime(format, time.localtime(start_seconds))
@@ -1221,16 +1489,32 @@ def get_bhist_info(command='bhist -l', timeout=120):
     ====
     Returns a dict (single job). On timeout/error returns {'error': .., 'raw': ..}.
     """
-    bhist_compile_dic = {'job_compile': re.compile(r'.*Job <([0-9]+(\[[0-9]+\])?)>.*'),
-                         'job_name_compile': re.compile(r'.*Job Name <([^>]+)>.*'),
-                         'user_compile': re.compile(r'.*User <([^>]+)>.*'),
-                         'project_compile': re.compile(r'.*Project <([^>]+)>.*'),
-                         'queue_compile': re.compile(r'.*Queue <([^>]+)>.*'),
-                         'command_compile': re.compile(r'.*Command <(.+?\S|.+?\s>)>?(?:,\s*[A-Z][^<>]*<|$)'),
-                         'submitted_compile': re.compile(r'(\w+ \w+ \d+ [\d:]+): Submitted from host <([^>]+)>.*'),
-                         'dispatched_compile': re.compile(r'(\w+ \w+ \d+ [\d:]+): Dispatched.*on Host\(s\) <([^>]+)>.*'),
-                         'done_compile': re.compile(r'(\w+ \w+ \d+ [\d:]+): (Done successfully|Exited with exit code (\d+)|Termination request issued).*'),
-                         'exit_code_compile': re.compile(r'Exited with exit code (\d+)'),
+    # Field-name regexes allow \s* before '<' as a fallback for LSF builds whose
+    # continuation indent is not exactly 21 columns: the joiner only restores
+    # the space for a 21-space indent, so a different indent yields
+    # "Command<...>" and a fixed single space would never match.
+    bhist_compile_dic = {'job_compile': re.compile(r'^Job <([0-9]+(\[[0-9]+\])?)>,'),
+                         'job_name_compile': re.compile(r'.*Job Name\s*<([^>]+)>.*'),
+                         'user_compile': re.compile(r'.*User\s*<([^>]+)>.*'),
+                         'project_compile': re.compile(r'.*Project\s*<([^>]+)>.*'),
+                         'queue_compile': re.compile(r'.*Queue\s*<([^>]+)>.*'),
+                         # The real Command field lives on the "Job <...>" header
+                         # line only; event lines carry Pre/Post-execution Command
+                         # instead. Anchoring "Command <" at a field boundary
+                         # (line start or after ", ") keeps field text before or
+                         # after the real command (Job Name, Job Description,
+                         # Esub) from matching; the caller-side header guard
+                         # below is the backstop for the wrap-joined
+                         # "Pre-executionCommand <" forms.
+                         'command_compile': re.compile(r'(?:^|,\s*)Command\s*<(.+?\S)>?(?:,\s*[A-Z][^<>]*<|$)'),
+                         'submitted_compile': re.compile(r'(\w+ \w+\s+\d+ [\d:]+): Submitted from host <([^>]+)>.*'),
+                         'dispatched_compile': re.compile(r'(\w+ \w+\s+\d+ [\d:]+): Dispatched.*on Host\(s\) <([^>]+)>.*'),
+                         'done_compile': re.compile(r'(\w+ \w+\s+\d+ [\d:]+): (Done successfully'
+                                                    r'|Exited with exit code (\d+)'
+                                                    r'|Exited by LSF signal \w+'
+                                                    r'|Exited by signal \d+'
+                                                    r'|Exited'
+                                                    r'|Termination request issued).*'),
                          'cpu_time_compile': re.compile(r'.*The CPU time used is (\d+(\.\d+)?) seconds.*'),
                          'max_mem_compile': re.compile(r'.*MAX MEM: (\d+(\.\d+)?)\s*([KMGT]bytes).*'),
                          'avg_mem_compile': re.compile(r'.*AVG MEM: (\d+(\.\d+)?)\s*([KMGT]bytes).*')}
@@ -1249,7 +1533,36 @@ def get_bhist_info(command='bhist -l', timeout=120):
     raw_text = stdout.decode('utf-8', 'ignore')
     events = []
 
-    for line in raw_text.split('\n'):
+    # bhist -l wraps output at 79 columns when piped (not a terminal).
+    # Continuation lines are indented with spaces and do not start with a
+    # "Mon Nov  2 12:19:23:" timestamp or a "Job <...>" header. Without
+    # joining them, a long Job Name / Command / User field is split across
+    # physical lines and every field-boundary regex misses, silently dropping
+    # user/queue/command/started/finished for most real jobs.
+    logical_lines = []
+    new_record_start = re.compile(r'^\s*(Job <|\w{3} \w{3}\s+\d+ [\d:]+:)')
+
+    for physical_line in raw_text.split('\n'):
+        # Trailing report blocks ("MEMORY USAGE:", "PENDING TIME DETAILS:",
+        # "Summary of time ...") start in column 0 and are not continuations.
+        if (new_record_start.match(physical_line) or not logical_lines
+                or not physical_line[:1].isspace()):
+            logical_lines.append(physical_line)
+        else:
+            # bhist hard-truncates at column 79 and indents continuations by 21
+            # spaces. A word cut mid-token must be rejoined with no separator
+            # ("f" + "orce_release"), but a wrap landing on a space pushes that
+            # space to the continuation (22 spaces): the extra indent is the
+            # real space and must be kept ("-port" + " 45881").
+            body = physical_line.lstrip(' ')
+            extra_space = 0
+
+            if logical_lines[-1].lstrip().startswith('Job <'):
+                extra_space = max(0, len(physical_line) - len(body) - 21)
+
+            logical_lines[-1] += ' ' * extra_space + body
+
+    for line in logical_lines:
         line = line.strip()
 
         if not line:
@@ -1264,7 +1577,7 @@ def get_bhist_info(command='bhist -l', timeout=120):
         for key, pattern in bhist_compile_dic.items():
             match = pattern.match(line)
 
-            if not match:
+            if not match and key != 'command_compile':
                 continue
 
             if key == 'job_compile':
@@ -1278,7 +1591,15 @@ def get_bhist_info(command='bhist -l', timeout=120):
             elif key == 'queue_compile':
                 my_dic['queue'] = match.group(1)
             elif key == 'command_compile':
-                my_dic['command'] = match.group(1)
+                # The boundary-anchored pattern must match from mid-line
+                # (the Command field follows earlier fields on the header);
+                # the loop's match() call above never reaches it.
+                # Only the header line carries the real command; event lines
+                # wrap Pre/Post-execution commands there (see above).
+                match = pattern.search(line)
+
+                if match and line.startswith('Job <'):
+                    my_dic['command'] = match.group(1)
             elif key == 'submitted_compile':
                 my_dic['submitted_time'] = match.group(1)
                 my_dic['submitted_from'] = match.group(2)

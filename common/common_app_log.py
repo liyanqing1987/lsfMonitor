@@ -3,17 +3,19 @@
 # File Name   : common_app_log.py
 # Author      : liyanqing.1987
 # Created On  : 2026-09-03
-# Description : Tool launch log database operations. Each GUI launch appends
-#               one record to a shared SQLite db (<install>/db/log/log.db),
-#               one per-user table (app_log_<user>). Writing is best-effort:
-#               failures never block the GUI
+# Description : Tool launch log: each GUI launch appends one row to a shared
+#               SQLite db (one per-user table); writes are best-effort
 ################################
 
 import os
 import sys
 import datetime
 
-sys.path.append(str(os.environ.get('LSFMONITOR_INSTALL_PATH', '')))
+# Only extend sys.path when the install path is actually set; appending '' would
+# make the current working directory importable (matches common_run_log's guard)
+if 'LSFMONITOR_INSTALL_PATH' in os.environ:
+    sys.path.append(os.environ['LSFMONITOR_INSTALL_PATH'])
+
 from common import common_sqlite3
 
 # 'id' is an auto-increment surrogate key (not a business key) so INSERT OR
@@ -46,6 +48,7 @@ def init_app_log_db():
             os.makedirs(log_db_dir, exist_ok=True)
 
     try:
+        os.makedirs(log_db_dir, exist_ok=True)
         os.chmod(log_db_dir, 0o1777)
     except PermissionError:
         pass

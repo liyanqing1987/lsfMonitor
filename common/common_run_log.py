@@ -3,12 +3,9 @@
 # File Name   : common_run_log.py
 # Author      : liyanqing.1987
 # Created On  : 2026-08-31
-# Description : RUN panel command history database operations. Stores the
-#               command-history index in a shared SQLite db
-#               (<db_path>/run_log.db), one per-user table
-#               (run_history_<user>). Full stdout detail stays in text files
-#               (<db_path>/run/<user>/<date>_<time>.log); only its path is
-#               stored
+# Description : RUN panel command history: the index lives in a shared SQLite
+#               db, while full stdout stays in text files (only the path is
+#               stored)
 ################################
 
 import os

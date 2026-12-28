@@ -41,10 +41,12 @@ class Installation:
         self.prefix = CWD
         self.clean_mode = clean_mode
         self.force_mode = force_mode
-        self.tool_list = ['bin/sample', 'bin/report', 'bin/train', 'bin/predict', 'tools/update', 'web_app/setup', 'web_app/backend/dataCollector',
-                          'tools/.env', 'tools/predict_web.service', 'config/config.py', 'tools/stopservice.sh', 'tools/predict_gconf.py',
-                          'tools/esub.mem_predict', 'tools/train.sh', 'tools/update', 'tools/web_startup.sh', 'tools/predict_web.service'
-                          'db/model_db/latest',
+        self.tool_list = ['bin/sample', 'bin/report', 'bin/train', 'bin/predict',
+                          'tools/update', 'web_app/setup', 'web_app/backend/dataCollector',
+                          'tools/.env', 'tools/predict_web.service', 'config/config.py',
+                          'tools/stopservice.sh', 'tools/predict_gconf.py',
+                          'tools/esub.mem_predict', 'tools/train.sh',
+                          'tools/web_startup.sh', 'db/model_db/latest',
                           ]
 
         self.config_file = str(CWD) + '/config/config.py'
@@ -76,10 +78,11 @@ class Installation:
 
         for tool_name in tool_list:
             tool = str(CWD) + '/' + str(tool_name)
-            ld_library_path_setting = 'export LD_LIBRARY_PATH=$MEM_PREDICTION_INSTALL_PATH/lib:'
+            env_ld_path_list = [path for path in os.environ.get('LD_LIBRARY_PATH', '').split(':') if path]
+            ld_library_path_setting = 'export LD_LIBRARY_PATH=$MEM_PREDICTION_INSTALL_PATH/lib'
 
-            if 'LD_LIBRARY_PATH' in os.environ:
-                ld_library_path_setting = str(ld_library_path_setting) + str(os.environ['LD_LIBRARY_PATH'])
+            if env_ld_path_list:
+                ld_library_path_setting += ':' + ':'.join(env_ld_path_list)
 
             print('    Generate script "' + str(tool) + '".')
 
@@ -109,10 +112,11 @@ python3 $MEM_PREDICTION_INSTALL_PATH/""" + str(tool_name) + '.py "$@"')
         Generate web env scripts under <MEM_PREDICTION_INSTALL_PATH>/tools/*env.
         """
         tool = str(CWD) + '/' + 'tools/.env'
-        ld_library_path_setting = 'LD_LIBRARY_PATH=$MEM_PREDICTION_INSTALL_PATH/lib:'
+        env_ld_path_list = [path for path in os.environ.get('LD_LIBRARY_PATH', '').split(':') if path]
+        ld_library_path_setting = 'LD_LIBRARY_PATH=$MEM_PREDICTION_INSTALL_PATH/lib'
 
-        if 'LD_LIBRARY_PATH' in os.environ:
-            ld_library_path_setting = str(ld_library_path_setting) + str(os.environ['LD_LIBRARY_PATH'])
+        if env_ld_path_list:
+            ld_library_path_setting += ':' + ':'.join(env_ld_path_list)
 
         print('\n>>> Generate script "' + str(tool) + '".')
 
@@ -154,7 +158,7 @@ Type=simple
 WorkingDirectory=""" + str(self.prefix) + '/tools' + """
 EnvironmentFile=""" + str(self.prefix) + '/tools/.env' + ''"""
 ExecStart=""" + str(PYTHON_PATH) + '/gunicorn' + """ -c predict_gconf.py predict_web:app
-ExecStop=""" + str(self.prefix) + '/stopservice.sh' + """
+ExecStop=""" + str(self.prefix) + '/tools/stopservice.sh' + """
 
 Restart=on-failure
 
@@ -226,6 +230,7 @@ predict_model = "''' + default_predict_model + '''"
 # model training max lines, default 10,000,000. if set to '0' or '', means infinity.
 max_training_lines = 10000000
 ''')
+
                 os.makedirs(job_db_path, exist_ok=True)
                 os.makedirs(report_db_path, exist_ok=True)
                 os.makedirs(model_db_path, exist_ok=True)
@@ -290,6 +295,8 @@ max_training_lines = 10000000
                 with open(new_file, 'w') as ff:
                     ff.write(''.join(line_list))
 
+                os.chmod(new_file, 0o755)
+
     def gen_training_scripts(self):
         """
         Generate training scripts under <MEM_PREDICTION_INSTALL_PATH>/tools/train.sh.
@@ -311,15 +318,17 @@ exit_code=$?
 
 if [ $exit_code -ne 0 ]; then
     echo "training failed."
+    exit $exit_code
 fi
 
-# Update config predict model after training
+# Publish the model only after the RMSE gate passes
 """ + str(update_tool) + """
 
 exit_code=$?
 
 if [ $exit_code -ne 0 ]; then
     echo "update failed."
+    exit $exit_code
 fi
 """)
 
@@ -372,10 +381,10 @@ systemctl status predict_web.service
             remove_file = os.path.join(CWD, remove_file)
 
             try:
-                if os.path.exists(remove_file):
+                if os.path.lexists(remove_file):
                     print('    Remove "' + str(remove_file) + '"')
 
-                    if os.path.isfile(remove_file):
+                    if os.path.islink(remove_file) or os.path.isfile(remove_file):
                         os.remove(remove_file)
                     else:
                         shutil.rmtree(remove_file)
@@ -383,25 +392,25 @@ systemctl status predict_web.service
                 exit_code += 1
                 print('    *Warning*: Failed on removing "' + str(remove_file) + '": ' + str(warning))
 
-        sys.exit(exit_code)
+        return exit_code
 
     def run(self):
         if self.clean_mode:
             self.cleanup()
-        else:
-            self.check_python_version()
-            ip = self.get_host_ip()
-            port = self.get_free_port()
 
-            self.replace_key_word(ip=ip, port=port)
-            self.gen_shell_tools()
-            self.gen_predict_env_tools()
-            self.gen_config_file()
-            self.gen_web_service_tools()
-            self.gen_training_scripts()
-            self.gen_web_service_startup()
+        self.check_python_version()
+        ip = self.get_host_ip()
+        port = self.get_free_port()
 
-            print('\nDone, Please enjoy it.')
+        self.replace_key_word(ip=ip, port=port)
+        self.gen_shell_tools()
+        self.gen_predict_env_tools()
+        self.gen_config_file()
+        self.gen_web_service_tools()
+        self.gen_training_scripts()
+        self.gen_web_service_startup()
+
+        print('\nDone, Please enjoy it.')
 
 
 ################

@@ -2,22 +2,17 @@
 ################################
 # File Name   : common_config.py
 # Author      : liyanqing.1987
-# Created On : 2026-08-24
-# Description : Unified config loader for the top-level default and the four
-#               sidebar panels (lsf / license / run / ai). Every config has a
-#               uniform naming rule and an optional cluster-specific override:
-#
-#                 config.py            <-> config_<cluster>.py
-#                 config_<name>.py     <-> config_<name>_<cluster>.py
-#
-#               Each is overlaid by the user's file of the same name under
-#               ~/.lsfMonitor/config/. Loaded into sys.modules via importlib
-#               so panel configs never collide with each other.
+# Created On  : 2026-08-24
+# Description : Unified config loader for the four panels, overlaid by
+#               same-named files under ~/.lsfMonitor/config/
 ################################
 
 import os
+import re
 import sys
 import importlib.util
+
+_SAFE_CLUSTER_PATTERN = re.compile(r'^[A-Za-z0-9_.-]+$')
 
 
 def _config_paths(name, cluster):
@@ -29,12 +24,16 @@ def _config_paths(name, cluster):
     install_path = os.environ.get('LSFMONITOR_INSTALL_PATH', '')
     local_config_dir = os.path.join(os.path.expanduser('~'), '.lsfMonitor', 'config')
 
+    # Never build a path from an unsafe cluster name (defensive; the cluster
+    # normally comes from lsid)
+    safe_cluster = str(cluster) if cluster and _SAFE_CLUSTER_PATTERN.match(str(cluster)) else ''
+
     if name:
         base_name = f'config_{name}.py'
-        cluster_name = f'config_{name}_{cluster}.py'
+        cluster_name = f'config_{name}_{safe_cluster}.py'
     else:
         base_name = 'config.py'
-        cluster_name = f'config_{cluster}.py'
+        cluster_name = f'config_{safe_cluster}.py'
 
     return (
         os.path.join(install_path, 'config', base_name),
@@ -79,6 +78,21 @@ def load_config(name='', cluster=''):
             _merge_config(config, overlay)
 
     sys.modules[module_name] = config
+
+    return config
+
+
+def load_config_required(name, cluster=''):
+    """Load a panel config (name != '') that never returns None.
+
+    load_config raises FileNotFoundError for a missing panel base config
+    already; this wrapper only gives that contract a non-Optional return
+    type so callers (and pyright) can use config.xxx without a None check.
+    """
+    config = load_config(name, cluster)
+
+    if config is None:
+        raise FileNotFoundError(f'Base config file not found: config/config_{name}.py')
 
     return config
 

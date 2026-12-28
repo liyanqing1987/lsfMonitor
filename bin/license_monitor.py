@@ -2,7 +2,7 @@
 ################################
 # File Name   : license_monitor.py
 # Author      : liyanqing.1987
-# Created On : 2026-08-25
+# Created On  : 2026-08-25
 # Description : lsfMonitor unified GUI launcher focused on the License panel
 #               Injects --panel=license and delegates to gui.main_window.main()
 ################################

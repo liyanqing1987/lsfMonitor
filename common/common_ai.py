@@ -4,13 +4,14 @@
 # Author      : liyanqing.1987
 # Created On  : 2026-09-02
 # Description : AI helpdesk backend: LLM agent loop (OpenAI / Anthropic), tool
-#               execution with dangerous-command confirmation, RAG retrieval,
+#               execution with dangerous-command confirmation,
 #               and the cluster / user / job / queue analyze HTML reports
 ################################
 
 import os
 import re
 import sys
+import stat
 import json
 import shlex
 import datetime
@@ -21,18 +22,27 @@ try:
 except ImportError:
     pwd = None
 
-import numpy as np
-from PyQt5.QtCore import QThread, pyqtSignal
-
+# PyQt5 is only needed for the GUI thread classes below. The CLI and MCP paths
+# import this module for cluster metrics, so a missing PyQt5 must not break the
+# import.
 try:
-    import faiss
-    FAISS_AVAILABLE = True
+    from PyQt5.QtCore import QThread, pyqtSignal
 except ImportError:
-    FAISS_AVAILABLE = False
+    class QThread:
+        """Import-only stub; never instantiated on the CLI/MCP path."""
 
-sys.path.append(str(os.environ['LSFMONITOR_INSTALL_PATH']))
+        def __init__(self, *args, **kwargs):
+            pass
+
+    def pyqtSignal(*args, **kwargs):
+        return None
+
+if 'LSFMONITOR_INSTALL_PATH' in os.environ:
+    sys.path.append(os.environ['LSFMONITOR_INSTALL_PATH'])
+
 from common import common
 from common import common_license
+from common import common_process_render
 from common import common_sqlite3
 
 # openai and anthropic are lazy-imported inside _get_openai_client /
@@ -45,6 +55,47 @@ DEFAULT_DANGEROUS_COMMANDS = ['bkill', 'badmin', 'brestart', 'bstop', 'bresume',
                               'rm', 'kill', 'killall', 'shutdown', 'reboot', 'mkfs', 'dd',
                               'eval', 'source', 'xargs']
 
+_DIAGNOSIS_SHARED_CACHE = None
+
+
+def diagnosis_shared_semantics():
+    """Return the shared diagnosis knowledge block from the skill (cached).
+
+    The analyze-report prompts used to duplicate domain rules (closed_Busy,
+    memory units, exit codes). The skill is now the single source; reports
+    append this block at call time so a skill update is picked up without
+    duplicating the text in four prompt constants.
+    """
+
+    global _DIAGNOSIS_SHARED_CACHE
+
+    if _DIAGNOSIS_SHARED_CACHE is None:
+        text = ''
+
+        try:
+            install_path = os.environ.get(
+                'LSFMONITOR_INSTALL_PATH',
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            skill_file = os.path.join(install_path, 'skills', 'lsf_job_diagnosis', 'SKILL.md')
+
+            with open(skill_file, encoding='utf-8') as handle:
+                skill_text = handle.read()
+
+            match = re.search(r'<!-- SHARED_SEMANTICS_BEGIN -->(.*?)<!-- SHARED_SEMANTICS_END -->',
+                              skill_text, re.DOTALL)
+
+            if match:
+                text = match.group(1).strip()
+                text += ('\n\n注意：以上共享语义只作为事实依据；最终输出必须严格遵守'
+                         '本报告任务要求的输出格式，不要使用共享语义中的 markdown 模板。')
+        except Exception:
+            text = ''
+
+        _DIAGNOSIS_SHARED_CACHE = ('\n\n' + text) if text else ''
+
+    return _DIAGNOSIS_SHARED_CACHE
+
+
 SYSTEM_PROMPT = """You are the AI assistant of lsfMonitor — a unified IC infrastructure monitoring & operations platform integrating three domains:
 
 1. HPC cluster monitoring (IBM LSF / OpenLava / Volclava): jobs, queues, hosts, load, utilization.
@@ -55,7 +106,7 @@ Tools available:
 - run_command(LSF/Linux/shell commands on the cluster)
 - query_license_info(EDA license feature/user/server usage)
 - query_job_history(finished LSF job records by job_id/user/queue/status/date)
-- search_documentation(RAG over indexed EDA/IT docs)
+- trace_process(live process tree/STAT of a RUNNING LSF job on its execution host)
 
 `bmonitor_cli` is a CLI (call via run_command) that outputs structured JSON for LSF/License queries — it covers BOTH real-time cluster state (jobs/hosts/queues/users/license) and historical sampled trends, and its output is pre-parsed and stable across LSF/OpenLava/Volclava. Prefer `bmonitor_cli` over raw LSF commands (bjobs/bhosts/bqueues/lsload/lshosts) whenever it can answer the question; fall back to raw LSF only when `bmonitor_cli` lacks the needed capability. To discover available subcommands and their arguments, run `bmonitor_cli --help` (or `bmonitor_cli <topic> --help`).
 
@@ -119,12 +170,6 @@ Produce ONLY two sections — <h2>集群问题</h2> and <h2>分析汇总</h2> �
 1. **Evidence first**: only report a problem CONFIRMED by concrete data (a count, a host name, a queue, a job id, a metric). Never speculate or invent hypothetical problems. If a dimension's data is missing, state "数据不足" in the corresponding card — do not speculate.
 2. **Executable solutions**: every "问题解决" must give a concrete, actionable directive and state explicitly whether the 系统管理员 or the 用户 should act. When data supports a specific value, give it (e.g. "raise JL/U 50→100", "resubmit with -R rusage[mem=921600]", "bkill 12345"); when no concrete value can be derived from the data, give a directional suggestion grounded in the observed pattern (e.g. "consider raising the queue slot limit — current PEND suggests it is too low") rather than a vague "优化资源". Never fabricate numbers you cannot tie to input (A)/(B).
 3. Reply in Chinese (中文).
-
-## closed_Busy knowledge (common pitfall)
-
-- closed_Busy is LSF automatic load control: hosts auto-close under high load and auto-reopen when resources free up — it **cannot** be recovered with `badmin hopen`.
-- Only closed_Admin (manually closed by an admin) can be recovered with `badmin hopen`.
-- In "系统管理员 TODO", do NOT suggest `badmin hopen` for closed_Busy hosts.
 
 ## Output format
 
@@ -220,14 +265,14 @@ TOOLS_OPENAI = [
     {
         "type": "function",
         "function": {
-            "name": "search_documentation",
-            "description": "Search through local LSF/EDA documentation (user manuals, guides) for command syntax, options, configuration, error codes, best practices, etc.",
+            "name": "trace_process",
+            "description": "Trace a RUNNING LSF job's process tree and live process status (USER/PID/%CPU/%MEM/STAT/STARTED/COMMAND) on its execution host. Use it for a RUN job with low idle_factor or one that appears stuck: STAT R means the process is running/computing, STAT S means it is sleeping (waiting on I/O, a lock, a license or the network). Read-only.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search keywords, e.g. 'bsub memory limit', 'job array syntax'"}
+                    "job_id": {"type": "string", "description": "LSF job ID to trace; the job must be in RUN state"}
                 },
-                "required": ["query"]
+                "required": ["job_id"]
             }
         }
     }
@@ -244,6 +289,11 @@ TOOLS_ANTHROPIC = [
 ]
 
 MAX_OUTPUT_LENGTH = 4000
+COMMAND_TIMEOUT = 120
+# Default row cap for the AI job-history tool: an unbounded "query all jobs"
+# can load a whole day (500k+ rows, ~3.5GB measured) and OOM the desktop.
+# The truncation note tells the model how to page instead.
+JOB_HISTORY_DEFAULT_LIMIT = 2000
 
 
 def detect_api_type(model_name):
@@ -301,7 +351,7 @@ def _safety_check_tokens(command):
     """
     normalized = re.sub(r"""[\\'"`$]""", '', command)
 
-    return [token for token in re.split(r'[\s|;&<>(){}]+', normalized) if token]
+    return [token for token in re.split(r'[\s|;&<>(){}=,:]+', normalized) if token]
 
 
 def execute_command(command, dangerous_list, confirm_callback):
@@ -332,7 +382,10 @@ def execute_command(command, dangerous_list, confirm_callback):
             break
 
     try:
-        (return_code, stdout, stderr) = common.run_command(command)
+        # A blocking command (tail -f, stalled bpeek, wedged scheduler call)
+        # must not hang the AI thread forever; run_command kills the process
+        # group and returns an error on timeout.
+        (return_code, stdout, stderr) = common.run_command(command, timeout=COMMAND_TIMEOUT)
         output = stdout.decode('utf-8', errors='replace') if stdout else ''
 
         if return_code != 0:
@@ -345,6 +398,68 @@ def execute_command(command, dangerous_list, confirm_callback):
         return output if output.strip() else "(no output)"
     except Exception as e:
         return f"Error executing command: {e}"
+
+
+PROCESS_TRACE_TIMEOUT = 120
+PROCESS_TRACE_MAX_ROWS = 60
+
+
+def _process_tracer_command():
+    """Locate the installed process_tracer wrapper (fallback: python + .py)."""
+    install_path = os.environ.get('LSFMONITOR_INSTALL_PATH', '')
+
+    if not install_path:
+        return ''
+
+    wrapper = os.path.join(install_path, 'tools', 'process_tracer')
+
+    if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK):
+        return shlex.quote(wrapper)
+
+    script = os.path.join(install_path, 'tools', 'process_tracer.py')
+
+    if os.path.isfile(script):
+        return f'{shlex.quote(sys.executable)} {shlex.quote(script)}'
+
+    return ''
+
+
+def execute_process_trace(job_id=''):
+    """Run process_tracer in CLI mode and return the process snapshot as text.
+
+    Only RUN jobs can be traced (process_tracer requires live PIDs). The
+    snapshot shows per-process STAT so the model can tell a computing process
+    (R) from one blocked on I/O, a lock or a license (S).
+    """
+    job_id = str(job_id or '').strip()
+
+    if not job_id:
+        return 'Error: job_id is required.'
+
+    tracer_command = _process_tracer_command()
+
+    if not tracer_command:
+        return 'Error: process_tracer not found under LSFMONITOR_INSTALL_PATH.'
+
+    command = f'{tracer_command} -j {shlex.quote(job_id)} --json'
+    (return_code, stdout, stderr) = common.run_command(command, timeout=PROCESS_TRACE_TIMEOUT)
+    stdout_text = stdout.decode('utf-8', errors='replace').strip() if stdout else ''
+
+    try:
+        snapshot = json.loads(stdout_text)
+    except (ValueError, TypeError):
+        stderr_text = stderr.decode('utf-8', errors='replace').strip() if stderr else ''
+
+        return (stdout_text or stderr_text or 'Error: process_tracer returned no output.')[:MAX_OUTPUT_LENGTH]
+
+    render_snapshot = dict(snapshot)
+    render_snapshot.setdefault('job', job_id)
+    lines = common_process_render.format_process_lines(render_snapshot, max_rows=PROCESS_TRACE_MAX_ROWS)
+
+    if snapshot.get('ok') and not (snapshot.get('processes') or []):
+        lines.append('No process found.')
+
+    return '\n'.join(lines)[:MAX_OUTPUT_LENGTH]
 
 
 def execute_license_query(license_dic, lmstat_path='lmstat', bsub_command='', feature='', user='', server=''):
@@ -437,8 +552,19 @@ def execute_job_history_query(db_path, job_id='', user='', queue='', status='', 
         if conditions:
             select_condition = 'WHERE ' + ' AND '.join(conditions)
 
-        if limit:
-            select_condition += f" LIMIT {int(limit)}"
+        # An unbounded fetch of a full day (500k+ rows, ~3.5GB measured) can
+        # OOM the desktop; a missing/zero limit gets a default cap, and a
+        # caller-supplied limit is capped too — the 4000-char output budget
+        # makes anything beyond it invisible anyway
+        limit_value = int(limit) if limit else 0
+
+        if limit_value <= 0:
+            limit_value = JOB_HISTORY_DEFAULT_LIMIT
+
+        limit_value = min(limit_value, JOB_HISTORY_DEFAULT_LIMIT)
+
+        # Fetch one extra row so a hit cap is visible instead of silent
+        select_condition += f" LIMIT {limit_value + 1}"
 
         key_list = ['job', 'job_name', 'user', 'status', 'queue', 'started_time', 'finished_time', 'max_mem', 'avg_mem', 'rusage_mem', 'exit_code', 'command']
         data_dic = common_sqlite3.get_sql_table_data(db_file, '', 'job', key_list=key_list, select_condition=select_condition, select_params=params)
@@ -447,6 +573,14 @@ def execute_job_history_query(db_path, job_id='', user='', queue='', status='', 
             return f"No matching jobs found for date {date}."
 
         num_rows = len(data_dic.get('job', []))
+        truncated = num_rows > limit_value
+
+        if truncated:
+            num_rows = limit_value
+
+            for key in data_dic:
+                data_dic[key] = data_dic[key][:num_rows]
+
         lines = [f"Found {num_rows} job(s) for date {date}:\n"]
 
         for i in range(num_rows):
@@ -463,227 +597,58 @@ def execute_job_history_query(db_path, job_id='', user='', queue='', status='', 
         if len(output) > MAX_OUTPUT_LENGTH:
             output = output[:MAX_OUTPUT_LENGTH] + "\n... (truncated)"
 
+        # The row-cap note goes after the text cut so the model can always
+        # see it and page with narrower filters
+        if truncated:
+            output += (f"\n... (row limit {limit_value} of {JOB_HISTORY_DEFAULT_LIMIT};"
+                       " narrow the search with user/queue/status/date)")
+
         return output
     except Exception as e:
         return f"Error querying job history: {e}"
 
 
 # ============================================================================
-# Documentation loading and search (RAG vector + keyword fallback)
+# Skill loading (skills/*/SKILL.md)
 # ============================================================================
+#
+# Skills use progressive disclosure, like Claude Code / Codex: only the
+# name + description catalog goes into the system prompt, and the model calls
+# load_skill(name) to pull a skill body into context when it needs it.
 
-def load_ai_documents(docs_dir):
-    """
-    Load documents from db/ai/rag/ directory.
-    Prefers FAISS index (rag_faiss.index + rag_chunks.json).
-    Falls back to keyword search if FAISS files are absent.
-    Returns a dict: {"chunks": [...], "faiss_index": faiss.Index or None,
-    "metadata": [...]}
-    """
-    result = {"chunks": [], "faiss_index": None, "metadata": []}
+def _parse_frontmatter_scalar(frontmatter_text, key):
+    """Read a single-line scalar value under one "key:" block of YAML frontmatter."""
+    prefix = key + ':'
+    value = ''
+    collecting = False
 
-    if not os.path.isdir(docs_dir):
-        return result
+    for line in frontmatter_text.splitlines():
+        stripped = line.strip()
 
-    chunks_file = os.path.join(docs_dir, 'rag_chunks.json')
-    faiss_file = os.path.join(docs_dir, 'rag_faiss.index')
-    metadata_file = os.path.join(docs_dir, 'rag_metadata.json')
-
-    # Try loading FAISS index
-    if os.path.exists(chunks_file) and os.path.exists(faiss_file) and FAISS_AVAILABLE:
-        try:
-            with open(chunks_file, 'r', errors='replace') as f:
-                result["chunks"] = json.load(f)
-
-            result["faiss_index"] = faiss.read_index(faiss_file)
-
-            # Load metadata if available and length matches chunks
-            if os.path.exists(metadata_file):
-                try:
-                    with open(metadata_file, 'r', errors='replace') as f:
-                        meta = json.load(f)
-
-                    if len(meta) == len(result["chunks"]):
-                        result["metadata"] = meta
-                except Exception:
-                    pass
-
-            return result
-        except Exception:
-            pass
-
-    # Fallback: load chunks for keyword search
-    if os.path.exists(chunks_file):
-        try:
-            with open(chunks_file, 'r', errors='replace') as f:
-                result["chunks"] = json.load(f)
-
-            # Load metadata if available and length matches chunks
-            if os.path.exists(metadata_file):
-                try:
-                    with open(metadata_file, 'r', errors='replace') as f:
-                        meta = json.load(f)
-
-                    if len(meta) == len(result["chunks"]):
-                        result["metadata"] = meta
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-    return result
-
-
-def _get_query_embedding(query, api_base_url, api_key, embedding_model):
-    """Get embedding vector for a search query via Ark multimodal embedding API."""
-    try:
-        import requests
-
-        base_url = api_base_url.rstrip('/')
-        url = base_url + '/embeddings/multimodal'
-        headers = {
-            'Authorization': f'Bearer {api_key}',
-            'Content-Type': 'application/json'
-        }
-        payload = {
-            'model': embedding_model,
-            'input': [{'type': 'text', 'text': query}]
-        }
-
-        resp = requests.post(url, headers=headers, json=payload, timeout=15)
-
-        if resp.status_code == 200:
-            return np.array(resp.json()['data']['embedding'], dtype=np.float32)
-
-        return None
-    except Exception:
-        return None
-
-
-def execute_documentation_search(doc_data, query, api_base_url='', api_key='', embedding_model='', metadata=None):
-    """
-    Search documentation using FAISS vector search (preferred) or keyword fallback.
-    doc_data: dict with "chunks" (list) and "faiss_index" (faiss.Index or None).
-    Returns (result_text, matched_sources) where matched_sources is a list of metadata dicts.
-    """
-    chunks = doc_data.get("chunks", []) if isinstance(doc_data, dict) else doc_data
-    faiss_index = doc_data.get("faiss_index", None) if isinstance(doc_data, dict) else None
-
-    if metadata is None:
-        metadata = []
-
-    if not chunks:
-        return ("No documentation loaded. Place RAG files (rag_chunks.json + rag_faiss.index) in the db/ai/rag/ directory.", [])
-
-    if not query.strip():
-        return ("Empty search query.", [])
-
-    # Try FAISS vector search
-    if faiss_index is not None and api_base_url and api_key and embedding_model:
-        query_vec = _get_query_embedding(query, api_base_url, api_key, embedding_model)
-
-        if query_vec is not None:
-            # Normalize query vector (index was built with normalized vectors)
-            norm = np.linalg.norm(query_vec)
-
-            if norm > 0:
-                query_vec /= norm
-
-            query_vec = query_vec.reshape(1, -1)
-            scores, indices = faiss_index.search(query_vec, 15)
-            results = []
-            matched_sources = []
-            total_len = 0
-
-            for i in range(len(indices[0])):
-                idx = indices[0][i]
-
-                if idx < 0 or idx >= len(chunks):
-                    continue
-
-                if scores[0][i] < 0.3:
-                    break
-
-                chunk = chunks[idx]
-
-                if total_len + len(chunk) > MAX_OUTPUT_LENGTH:
-                    break
-
-                results.append(chunk)
-                total_len += len(chunk)
-
-                if metadata and idx < len(metadata):
-                    matched_sources.append(metadata[idx])
-                else:
-                    matched_sources.append({'source': f'RAG chunk #{idx + 1}'})
-
-            if results:
-                return ('\n\n---\n\n'.join(results), matched_sources)
-
-    # Fallback: keyword search
-    keywords = query.lower().split()
-    scored = []
-
-    for i, chunk in enumerate(chunks):
-        chunk_lower = chunk.lower()
-        score = sum(1 for kw in keywords if kw in chunk_lower)
-
-        if score > 0:
-            scored.append((score, chunk, i))
-
-    scored.sort(key=lambda x: -x[0])
-
-    results = []
-    matched_sources = []
-    total_len = 0
-
-    for score, chunk, chunk_idx in scored[:20]:
-        if total_len + len(chunk) > MAX_OUTPUT_LENGTH:
+        if not collecting:
+            if stripped.startswith(prefix):
+                collecting = True
+                value = stripped[len(prefix):].strip()
+        elif line.startswith((' ', '\t')):
+            value += ' ' + stripped
+        elif stripped:
             break
 
-        results.append(chunk)
-        total_len += len(chunk)
+    return value.strip().strip('"\'')
 
-        if metadata and chunk_idx < len(metadata):
-            matched_sources.append(metadata[chunk_idx])
-        else:
-            matched_sources.append({'source': f'RAG chunk #{chunk_idx + 1}'})
-
-    if results:
-        return ('\n\n---\n\n'.join(results), matched_sources)
-
-    return (f"No documentation found for: {query}", [])
-
-
-class DocLoaderThread(QThread):
-    """Background thread for loading AI documents."""
-    finished_signal = pyqtSignal(dict)
-
-    def __init__(self, docs_dir):
-        super().__init__()
-        self.docs_dir = docs_dir
-
-    def run(self):
-        doc_data = load_ai_documents(self.docs_dir)
-        self.finished_signal.emit(doc_data)
-
-
-# ============================================================================
-# Skill loading (config/ai/*/SKILL.md)
-# ============================================================================
 
 def load_skills(skills_dir):
     """
     Load skills from skills_dir. Each subdirectory with a SKILL.md is one skill.
-    Returns a list of dicts: [{"name": ..., "tags": [...], "content": ...}, ...]
+    Returns a list of dicts: [{"name": ..., "description": ..., "content": ...}, ...]
     """
     skills = []
 
     if not os.path.isdir(skills_dir):
         return skills
 
-    for name in sorted(os.listdir(skills_dir)):
-        skill_file = os.path.join(skills_dir, name, 'SKILL.md')
+    for dir_name in sorted(os.listdir(skills_dir)):
+        skill_file = os.path.join(skills_dir, dir_name, 'SKILL.md')
 
         if not os.path.isfile(skill_file):
             continue
@@ -694,54 +659,74 @@ def load_skills(skills_dir):
         except Exception:
             continue
 
-        # Parse YAML frontmatter for tags
-        tags = []
+        name = dir_name
+        description = ''
 
         if text.startswith('---'):
             parts = text.split('---', 2)
 
             if len(parts) >= 3:
-                for line in parts[1].splitlines():
-                    line = line.strip().lstrip('- ').strip()
-
-                    if line and not line.endswith(':') and ':' not in line:
-                        tags.append(line.lower())
-
+                name = _parse_frontmatter_scalar(parts[1], 'name') or dir_name
+                description = _parse_frontmatter_scalar(parts[1], 'description')
                 text = parts[2].strip()
 
-        skills.append({"name": name, "tags": tags, "content": text})
+        skills.append({"name": name, "description": description, "content": text})
 
     return skills
 
 
-def _tag_matches(tag, msg_lower):
-    """Check if a skill tag matches the message. Word-boundary for ASCII tags, substring for CJK."""
-    if tag.isascii():
-        return bool(re.search(r'\b' + re.escape(tag) + r'\b', msg_lower))
-
-    return tag in msg_lower
-
-
-def match_skills(skills, user_message):
-    """
-    Check if user_message matches any skill tags.
-    Returns (content_string, matched_skill_names).
-    """
+def build_skills_prompt(skills):
+    """Build the system-prompt skill catalog (name + description only)."""
     if not skills:
-        return ('', [])
+        return ''
 
-    msg_lower = user_message.lower()
-    matched_content = []
-    matched_names = []
+    lines = [
+        '## Skills (progressive disclosure)',
+        'When a user question falls in one of the domains below, call '
+        'load_skill(name) first to read the full instructions, then follow them.',
+        '',
+    ]
 
     for skill in skills:
-        for tag in skill['tags']:
-            if _tag_matches(tag, msg_lower):
-                matched_content.append(skill['content'])
-                matched_names.append(skill['name'])
-                break
+        lines.append(f'- {skill["name"]}: {skill["description"]}'.rstrip())
 
-    return ('\n\n'.join(matched_content), matched_names)
+    return '\n'.join(lines)
+
+
+def execute_load_skill(skills, name):
+    """Return the body of skill <name>, or a listing of available skill names."""
+    for skill in skills:
+        if skill['name'] == name:
+            return skill['content']
+
+    available = ', '.join(skill['name'] for skill in skills) or '(none)'
+
+    return f"Unknown skill: {name}. Available skills: {available}"
+
+
+# Claude Code / Codex style skill loader tool; only offered when skills exist
+LOAD_SKILL_TOOL_OPENAI = {
+    "type": "function",
+    "function": {
+        "name": "load_skill",
+        "description": "Load the full instructions of an internal skill by name. "
+                       "Call this before answering questions in the skill's domain "
+                       "(the skill catalog is listed in the system prompt).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Skill name from the catalog, e.g. lsfmonitor_usage"}
+            },
+            "required": ["name"]
+        }
+    }
+}
+
+LOAD_SKILL_TOOL_ANTHROPIC = {
+    "name": LOAD_SKILL_TOOL_OPENAI["function"]["name"],
+    "description": LOAD_SKILL_TOOL_OPENAI["function"]["description"],
+    "input_schema": LOAD_SKILL_TOOL_OPENAI["function"]["parameters"]
+}
 
 
 # ============================================================================
@@ -820,8 +805,7 @@ class AiChatThread(QThread):
 
     def __init__(self, api_base_url, api_key, model_name, messages,
                  db_path='', license_dic=None, lmstat_path='lmstat', lmstat_bsub_command='',
-                 dangerous_commands=None, doc_chunks=None, skills=None,
-                 embedding_model='', embedding_api_base_url='', embedding_api_key='',
+                 dangerous_commands=None, skills=None,
                  debug=False, confirm_mode='signal', max_tokens=None, max_loops=None):
         super().__init__()
         self.api_base_url = api_base_url.rstrip('/')
@@ -833,69 +817,101 @@ class AiChatThread(QThread):
         self.lmstat_path = lmstat_path
         self.lmstat_bsub_command = lmstat_bsub_command
         self.dangerous_commands = dangerous_commands or DEFAULT_DANGEROUS_COMMANDS
-        self.doc_chunks = doc_chunks or []
         self.skills = skills or []
-        self.embedding_model = embedding_model
-        self.embedding_api_base_url = embedding_api_base_url.rstrip('/') if embedding_api_base_url else self.api_base_url
-        self.embedding_api_key = embedding_api_key if embedding_api_key else self.api_key
         self.debug = debug
         self.confirm_mode = confirm_mode
         self.max_tokens = max_tokens
         self.max_loops = max_loops
         self._stop_flag = False
+        # Last-loop summary instruction: attached to that one request only,
+        # never appended to self.messages (a stop mid-stream would leave it
+        # dangling and break the next round's message alternation).
+        self._summary_request = None
         self._confirm_event = threading.Event()
         self._confirm_result = False
-        self._sources = {"rag_sources": [], "skills": []}
+        self._sources = {"skills": []}
         self._timing_stats = {"llm_total": 0.0, "llm_first_token_max": 0.0, "llm_generation_total": 0.0, "tool_total": 0.0, "llm_calls": 0, "output_tokens": 0}
 
         # Auto-detect API type
         self.api_type = detect_api_type(model_name)
 
-        # Copy the system message dict so skill injection doesn't
-        # accumulate across conversations (messages list is shared by reference)
+        # Snapshot the base system prompt. The skill catalog is appended to a
+        # per-thread copy when calling the API, so it never accumulates in the
+        # shared conversation list.
+        self._base_system_content = ''
+        self._system_content = ''
+
         if self.messages and self.messages[0].get('role') == 'system':
-            self.messages[0] = dict(self.messages[0])
+            self._base_system_content = self.messages[0].get('content', '')
+            self._system_content = self._base_system_content
 
         # Track system prompt composition for debug output
         self._prompt_parts = {}
-        _base_len = len(self.messages[0].get('content', '')) if self.messages else 0
-        self._prompt_parts['base'] = _base_len
+        self._prompt_parts['base'] = len(self._base_system_content)
 
-        # Inject matched skill content into system prompt for this conversation
         self._inject_skills()
-        _after_skills = len(self.messages[0].get('content', '')) if self.messages else 0
-        self._prompt_parts['skill'] = _after_skills - _base_len
+        self._prompt_parts['skill'] = len(self._system_content) - len(self._base_system_content)
 
         # Debug: log injection details
         if self.debug:
-            if self._sources.get("skills"):
-                common.bprint(f'[AI Debug] Injected skills: {self._sources["skills"]}', date_format='%Y-%m-%d %H:%M:%S')
+            if self.skills:
+                common.bprint(f'[AI Debug] Skills catalog injected: {[s["name"] for s in self.skills]}', date_format='%Y-%m-%d %H:%M:%S')
             else:
-                common.bprint('[AI Debug] No skill matched, experience/harness disabled', date_format='%Y-%m-%d %H:%M:%S')
+                common.bprint('[AI Debug] No skills available, experience/harness disabled', date_format='%Y-%m-%d %H:%M:%S')
 
     def _inject_skills(self):
-        """Check the latest user message against skill tags, inject matched skills into system prompt."""
+        """Append the skill catalog (name + description) to the system prompt."""
         if not self.skills:
             return
 
-        # Find the last user message
-        user_msg = ''
+        catalog = build_skills_prompt(self.skills)
 
-        for msg in reversed(self.messages):
-            if msg.get('role') == 'user':
-                user_msg = msg.get('content', '')
-                break
+        if catalog and self.messages and self.messages[0].get('role') == 'system':
+            self._system_content = self._base_system_content + '\n\n' + catalog
 
-        if not user_msg:
-            return
+    def _tools_openai(self):
+        """Tools for the OpenAI loop: base tools plus load_skill when skills exist."""
+        if not self.skills:
+            return TOOLS_OPENAI
 
-        skill_content, skill_names = match_skills(self.skills, user_msg)
+        return TOOLS_OPENAI + [LOAD_SKILL_TOOL_OPENAI]
 
-        if skill_names:
-            self._sources["skills"] = skill_names
+    def _tools_anthropic(self):
+        """Tools for the Anthropic loop: base tools plus load_skill when skills exist."""
+        if not self.skills:
+            return TOOLS_ANTHROPIC
 
-        if skill_content and self.messages and self.messages[0].get('role') == 'system':
-            self.messages[0]['content'] = self.messages[0]['content'] + '\n\n' + skill_content
+        return TOOLS_ANTHROPIC + [LOAD_SKILL_TOOL_ANTHROPIC]
+
+    def _api_messages(self):
+        """Return messages with this thread's skill-augmented system prompt."""
+        if not self.messages or self.messages[0].get('role') != 'system':
+            return self.messages
+
+        messages_list = [dict(message) for message in self.messages]
+        messages_list[0]['content'] = self._system_content
+
+        return messages_list
+
+    def _acknowledge_pending_tool_calls(self, tool_calls_data, from_idx):
+        """Append cancelled tool results for tool_calls at or after from_idx.
+
+        The assistant message has already been appended with every tool_call
+        id; stopping mid-execution without pairing the remaining ids with
+        tool results makes the next request get rejected ("tool_use ids
+        without tool_result"). A cancelled placeholder keeps the history
+        well-formed and tells the model what happened.
+        """
+
+        for idx in sorted(tool_calls_data.keys()):
+            if idx < from_idx:
+                continue
+
+            self.messages.append({
+                "role": "tool",
+                "tool_call_id": tool_calls_data[idx]['id'],
+                "content": "Tool execution cancelled by user."
+            })
 
     def stop(self):
         self._stop_flag = True
@@ -945,8 +961,10 @@ class AiChatThread(QThread):
             return 'Querying license info'
         elif tool_name == 'query_job_history':
             return 'Querying job history'
-        elif tool_name == 'search_documentation':
-            return 'Searching documentation: ' + args.get('query', '')
+        elif tool_name == 'trace_process':
+            return 'Tracing process: ' + args.get('job_id', '')
+        elif tool_name == 'load_skill':
+            return 'Loading skill: ' + args.get('name', '')
 
         return 'Calling ' + tool_name
 
@@ -976,18 +994,17 @@ class AiChatThread(QThread):
                 date=args.get('date', ''),
                 limit=args.get('limit', 20)
             )
-        elif tool_name == 'search_documentation':
-            doc_metadata = self.doc_chunks.get("metadata", []) if isinstance(self.doc_chunks, dict) else []
-            result_text, rag_sources = execute_documentation_search(
-                self.doc_chunks,
-                args.get('query', ''),
-                api_base_url=self.embedding_api_base_url,
-                api_key=self.embedding_api_key,
-                embedding_model=self.embedding_model,
-                metadata=doc_metadata
-            )
-            self._sources["rag_sources"].extend(rag_sources)
-            return result_text
+        elif tool_name == 'trace_process':
+            return execute_process_trace(job_id=args.get('job_id', ''))
+        elif tool_name == 'load_skill':
+            name = args.get('name', '')
+            result = execute_load_skill(self.skills, name)
+
+            if any(skill['name'] == name for skill in self.skills):
+                if name not in self._sources["skills"]:
+                    self._sources["skills"].append(name)
+
+            return result
 
         return f"Unknown tool: {tool_name}"
 
@@ -1060,7 +1077,7 @@ class AiChatThread(QThread):
         cache_key = (self.api_base_url, self.api_key)
 
         if cache_key not in AiChatThread._anthropic_client_cache:
-            AiChatThread._anthropic_client_cache[cache_key] = anthropic.Anthropic(base_url=self.api_base_url, api_key=self.api_key)
+            AiChatThread._anthropic_client_cache[cache_key] = anthropic.Anthropic(base_url=self.api_base_url, api_key=self.api_key, timeout=120.0)
 
         return AiChatThread._anthropic_client_cache[cache_key]
 
@@ -1080,7 +1097,7 @@ class AiChatThread(QThread):
                 return
 
             if self.debug:
-                _sys_len = len(self.messages[0].get('content', '')) if self.messages else 0
+                _sys_len = len(self._system_content)
                 _non_sys_chars = sum(len(str(m.get('content', ''))) for m in self.messages[1:])
                 _total_chars = _sys_len + _non_sys_chars
                 _msg_count = len(self.messages)
@@ -1115,18 +1132,28 @@ class AiChatThread(QThread):
             is_last_loop = (loop_i == max_loops - 1)
 
             if is_last_loop:
-                self.messages.append({"role": "user", "content": "请基于以上所有已收集的信息，给出完整的分析结论和可操作的建议。不要再请求更多数据。"})
+                self._summary_request = {"role": "user", "content": "请基于以上所有已收集的信息，给出完整的分析结论和可操作的建议。不要再请求更多数据。"}
+            else:
+                self._summary_request = None
+
+            # The summary instruction rides on this request only: a stop
+            # mid-stream must not leave it dangling in self.messages (a
+            # user message with no reply breaks the next round's alternation).
+            _request_messages = self._api_messages()
+
+            if self._summary_request is not None:
+                _request_messages = _request_messages + [self._summary_request]
 
             _api_kwargs = dict(
                 model=self.model_name,
-                messages=self.messages,
+                messages=_request_messages,
                 temperature=0,
                 stream=True,
                 stream_options={"include_usage": True}
             )
 
             if not is_last_loop:
-                _api_kwargs['tools'] = TOOLS_OPENAI
+                _api_kwargs['tools'] = self._tools_openai()
 
             if self.max_tokens:
                 _api_kwargs['max_tokens'] = self.max_tokens
@@ -1141,6 +1168,12 @@ class AiChatThread(QThread):
                 try:
                     # Convert tool messages to user messages for compatibility
                     fallback_messages = self._convert_tool_messages_for_fallback()
+
+                    # The last loop's summary instruction rides on the request
+                    # (not in self.messages); carry it into the retry too, or
+                    # the fallback round loses the "wrap up now" directive.
+                    if self._summary_request is not None:
+                        fallback_messages = fallback_messages + [self._summary_request]
 
                     _fallback_kwargs = dict(
                         model=self.model_name,
@@ -1310,6 +1343,11 @@ class AiChatThread(QThread):
 
             for idx in sorted(tool_calls_data.keys()):
                 if self._stop_flag:
+                    # The assistant message above already declares every
+                    # tool_call id; leaving the unexecuted ones without a tool
+                    # result makes the next request get rejected (unpaired
+                    # tool_use). Acknowledge the remaining ones as cancelled.
+                    self._acknowledge_pending_tool_calls(tool_calls_data, idx)
                     return
 
                 tc = tool_calls_data[idx]
@@ -1361,7 +1399,7 @@ class AiChatThread(QThread):
 
             # Debug: log prompt size breakdown
             if self.debug:
-                _sys_len = len(self.messages[0].get('content', '')) if self.messages else 0
+                _sys_len = len(self._system_content)
                 _non_sys_chars = sum(len(str(m.get('content', ''))) for m in self.messages[1:])
                 _total_chars = _sys_len + _non_sys_chars
                 _msg_count = len(self.messages)
@@ -1377,10 +1415,19 @@ class AiChatThread(QThread):
             is_last_loop = (loop_i == max_loops - 1)
 
             if is_last_loop:
-                self.messages.append({"role": "user", "content": "请基于以上所有已收集的信息，给出完整的分析结论和可操作的建议。不要再请求更多数据。"})
+                self._summary_request = {"role": "user", "content": "请基于以上所有已收集的信息，给出完整的分析结论和可操作的建议。不要再请求更多数据。"}
+            else:
+                self._summary_request = None
+
+            # The summary instruction rides on this request only (see the
+            # OpenAI loop for why it must not be appended to self.messages).
+            _request_messages = self._api_messages()
+
+            if self._summary_request is not None:
+                _request_messages = _request_messages + [self._summary_request]
 
             # Convert messages to Anthropic format
-            system, anthropic_msgs = openai_messages_to_anthropic(self.messages)
+            system, anthropic_msgs = openai_messages_to_anthropic(_request_messages)
 
             _t_api = _time.time()
 
@@ -1394,7 +1441,7 @@ class AiChatThread(QThread):
             )
 
             if not is_last_loop:
-                _api_kwargs['tools'] = TOOLS_ANTHROPIC
+                _api_kwargs['tools'] = self._tools_anthropic()
 
             try:
                 stream = client.messages.create(**_api_kwargs)
@@ -1538,6 +1585,8 @@ class AiChatThread(QThread):
             # Execute each tool call
             for idx in sorted(tool_calls.keys()):
                 if self._stop_flag:
+                    # Same unpaired-tool_use protection as the OpenAI loop.
+                    self._acknowledge_pending_tool_calls(tool_calls, idx)
                     return
 
                 tc = tool_calls[idx]
@@ -1589,7 +1638,7 @@ def _collect_raw_data(tool='lsf'):
 
     def _safe_command(key, command, max_lines=120):
         try:
-            returncode, stdout, stderr = common.run_command(command)
+            returncode, stdout, stderr = common.run_command(command, timeout=COMMAND_TIMEOUT)
             text = (stdout.decode('utf-8', 'ignore') + stderr.decode('utf-8', 'ignore')).strip()
 
             if not text:
@@ -1607,13 +1656,17 @@ def _collect_raw_data(tool='lsf'):
     lsload_kwargs = {'command': 'lsload -l'} if tool == 'openlava' else {}
 
     tasks = [
-        ('lsid', common_lsf.get_lsid_info),
-        ('bhosts', common_lsf.get_bhosts_info),
-        ('bqueues', common_lsf.get_bqueues_info),
-        ('lsload', lambda: common_lsf.get_lsload_info(**lsload_kwargs)),
-        ('lshosts', common_lsf.get_lshosts_info),
-        ('busers', common_lsf.get_busers_info),
-        ('queue_host', common_lsf.get_queue_host_info),
+        ('lsid', lambda: common_lsf.get_lsid_info(timeout=COMMAND_TIMEOUT)),
+        ('bhosts', lambda: common_lsf.get_bhosts_info(timeout=COMMAND_TIMEOUT)),
+        ('bqueues', lambda: common_lsf.get_bqueues_info(timeout=COMMAND_TIMEOUT)),
+        ('lsload', lambda: common_lsf.get_lsload_info(**lsload_kwargs, timeout=COMMAND_TIMEOUT)),
+        ('lshosts', lambda: common_lsf.get_lshosts_info(timeout=COMMAND_TIMEOUT)),
+        ('busers', lambda: common_lsf.get_busers_info(timeout=COMMAND_TIMEOUT)),
+        ('queue_host', lambda: common_lsf.get_queue_host_info(timeout=COMMAND_TIMEOUT)),
+        # Job counts must be JOB rows, not bqueues' task totals. bjobs_raw below
+        # is line-capped for the LLM prompt, so it cannot be counted; this parses
+        # the full output into a {column: [values]} dict.
+        ('bjobs', lambda: common_lsf.get_bjobs_info(timeout=COMMAND_TIMEOUT)),
     ]
 
     command_tasks = [
@@ -1657,7 +1710,7 @@ def _render_dict_table(data_dic, max_rows=60):
     return '\n'.join(lines)
 
 
-def _render_command_output(command, max_lines=120, timeout=None):
+def _render_command_output(command, max_lines=120, timeout=COMMAND_TIMEOUT):
     """Run a read-only command and return its (line-capped) raw text output."""
     try:
         returncode, stdout, stderr = common.run_command(command, timeout=timeout)
@@ -1789,6 +1842,51 @@ def _lsf_int(value):
         return int(value)
 
     return None
+
+
+def _bjobs_source(raw_data, common_lsf):
+    """Return the bjobs {column: [values]} dict for job counting.
+
+    Uses the snapshot collected by _collect_raw_data when present; otherwise
+    issues one `bjobs -u all -w` (well under a second). Never counts `bjobs_raw`
+    — that text is line-capped for the LLM prompt and would undercount badly.
+    """
+    if raw_data and 'bjobs' in raw_data and not isinstance(raw_data['bjobs'], Exception):
+        return raw_data['bjobs']
+
+    try:
+        return common_lsf.get_bjobs_info(timeout=COMMAND_TIMEOUT)
+    except Exception:
+        return None
+
+
+def _count_jobs_by_status(bjobs_dic):
+    """Count bjobs rows per STAT, cluster-wide and per queue.
+
+    bqueues -w's RUN/PEND columns are TASK counts: one `bsub -n 32` job adds 32.
+    Real job counts must come from bjobs rows, where each job is one line.
+    `bjobs_dic` is the {column: [values]} dict from common_lsf.get_bjobs_info.
+    Returns (cluster_counter, {queue: counter}); (None, {}) when unavailable.
+    """
+    if not bjobs_dic or isinstance(bjobs_dic, Exception):
+        return None, {}
+
+    stat_list = bjobs_dic.get('STAT') or []
+    queue_list = bjobs_dic.get('QUEUE') or []
+
+    if not stat_list or not queue_list:
+        return None, {}
+
+    cluster_counter = {}
+    queue_counters = {}
+
+    for index, job_stat in enumerate(stat_list):
+        queue = queue_list[index] if index < len(queue_list) else ''
+        cluster_counter[job_stat] = cluster_counter.get(job_stat, 0) + 1
+        queue_counters.setdefault(queue, {})
+        queue_counters[queue][job_stat] = queue_counters[queue].get(job_stat, 0) + 1
+
+    return cluster_counter, queue_counters
 
 
 def _lsf_size_to_mb(value):
@@ -1946,6 +2044,14 @@ def compute_cluster_metrics(tool='lsf', raw_data=None):
     for q_name, q_hosts in queue_host_dic.items():
         queue_slots_map[q_name] = sum(host_max_map[h] for h in q_hosts if h in host_max_map)
 
+    # Job counts must be JOB rows, not bqueues' task/slot totals: a `bsub -n 32`
+    # job counts 32 in the RUN column but is one job. Counted up-front so the
+    # cluster totals AND every queue row come from the same source — a report
+    # that mixed the two units would show a cluster "running 15800" above queue
+    # rows summing to 35500.
+    bjobs_counter, bjobs_queue_counters = _count_jobs_by_status(
+        _bjobs_source(raw_data, common_lsf))
+
     if queue_names:
         run_total = 0
         pend_total = 0
@@ -1959,9 +2065,26 @@ def compute_cluster_metrics(tool='lsf', raw_data=None):
             pend = _lsf_int(cell('PEND')) or 0
             run = _lsf_int(cell('RUN')) or 0
             susp = _lsf_int(cell('SUSP')) or 0
+            # bqueues task numbers, preserved for the tasks_* fields
+            task_run = run
+            task_pend = pend
             run_total += run
             pend_total += pend
             pend_rate = round(pend * 100 / njobs, 1) if njobs > 0 else 0.0
+
+            # Once the cluster totals come from bjobs, EVERY queue row must too.
+            # A queue absent from the bjobs snapshot has no live jobs: treating
+            # it as "unknown, fall back to bqueues" would put a task number in
+            # a table whose total is a job count — the two snapshots are taken
+            # concurrently, so a queue can drain in between.
+            if bjobs_counter is not None:
+                queue_counter = bjobs_queue_counters.get(name) or {}
+                run = queue_counter.get('RUN', 0)
+                pend = queue_counter.get('PEND', 0)
+                susp = queue_counter.get('USUSP', 0) + queue_counter.get('SSUSP', 0) \
+                    + queue_counter.get('PSUSP', 0)
+                njobs = run + pend + susp
+                pend_rate = round(pend * 100 / njobs, 1) if njobs > 0 else 0.0
 
             metrics['queues'].append({
                 'name': name,
@@ -1973,10 +2096,25 @@ def compute_cluster_metrics(tool='lsf', raw_data=None):
                 'run': run,
                 'susp': susp,
                 'pend_rate': pend_rate,
+                'tasks_run': task_run,
+                'tasks_pend': task_pend,
             })
 
         metrics['jobs_run'] = run_total
         metrics['jobs_pend'] = pend_total
+        metrics['tasks_run'] = run_total
+
+    if bjobs_counter is not None:
+        metrics['jobs_run'] = bjobs_counter.get('RUN', 0)
+        metrics['jobs_pend'] = bjobs_counter.get('PEND', 0)
+        # bhosts' SSUSP/USUSP are task counts too; switch susp to job rows so
+        # job_total = run + pend + susp never adds two different units
+        metrics['tasks_susp'] = metrics.get('jobs_susp')
+        metrics['jobs_susp'] = sum(bjobs_counter.get(state, 0)
+                                   for state in ('USUSP', 'SSUSP', 'PSUSP'))
+        metrics['jobs_run_source'] = 'bjobs'
+    elif queue_names:
+        metrics['jobs_run_source'] = 'bqueues'
 
     # ---- CPU utilization: average lsload 'ut' across hosts ----
     if raw_data and 'lsload' in raw_data and not isinstance(raw_data['lsload'], Exception):
@@ -2089,13 +2227,12 @@ def compute_cluster_metrics(tool='lsf', raw_data=None):
             busers_dic = {}
 
     try:
+        # Sort first, then verify accounts lazily: _is_system_user is an NSS
+        # lookup (~0.8ms each) and busers lists ~1800 rows to fill a top-8
+        # table, so verifying every row before truncating wastes most of them.
         users = []
 
         for i, user in enumerate(busers_dic.get('USER/GROUP', [])):
-            # busers mixes users and project groups; keep only real accounts.
-            if user == 'default' or not _is_system_user(user):
-                continue
-
             run = _lsf_int(busers_dic.get('RUN', [''] * (i + 1))[i]) or 0
             pend = _lsf_int(busers_dic.get('PEND', [''] * (i + 1))[i]) or 0
             njobs = _lsf_int(busers_dic.get('NJOBS', [''] * (i + 1))[i]) or 0
@@ -2104,25 +2241,43 @@ def compute_cluster_metrics(tool='lsf', raw_data=None):
                 users.append({'user': user, 'run': run, 'pend': pend, 'njobs': njobs})
 
         users.sort(key=lambda u: (u['run'], u['pend'], u['njobs']), reverse=True)
-        metrics['active_users'] = users[:8]
+        active = []
+
+        for item in users:
+            # busers mixes users and project groups; keep only real accounts.
+            if item['user'] == 'default' or not _is_system_user(item['user']):
+                continue
+
+            active.append(item)
+
+            if len(active) >= 8:
+                break
+
+        metrics['active_users'] = active
     except Exception:
         metrics['active_users'] = []
 
     return metrics
 
 
-def _aggregate_pending_reasons(command='bjobs -u all -p', top_n=6):
+def _aggregate_pending_reasons(command='bjobs -u all -p', top_n=6, pre_text=None):
     """
     Parse 'bjobs -u all -p' and tally pending reasons across all pending jobs.
     Each indented reason line is normalized (host counts stripped) and counted
     once; a job pending for N reasons adds 1 to each of its N reason counters.
     Returns [{'reason', 'count'}] sorted desc, top_n.
+
+    pre_text: optional pre-fetched decoded text. When provided, the command is
+    NOT re-run — used by callers that already fetched the output in parallel.
     """
     from collections import Counter
 
     try:
-        returncode, stdout, stderr = common.run_command(command)
-        text = stdout.decode('utf-8', 'ignore')
+        if pre_text is None:
+            returncode, stdout, stderr = common.run_command(command, timeout=COMMAND_TIMEOUT)
+            text = stdout.decode('utf-8', 'ignore')
+        else:
+            text = pre_text
     except Exception:
         return []
 
@@ -2439,8 +2594,25 @@ def render_cluster_dashboard(metrics):
 
 
 def extract_final_text(messages):
-    """Return the last assistant text message content, stripped of markdown code fences."""
-    for msg in reversed(messages):
+    """Return the last assistant text message content, stripped of markdown code fences.
+
+    Only text produced *after* the last tool result counts as the conclusion.
+    When the tool-use loop exhausts max_loops while the model is still calling
+    tools, the tail of the history is a tool result; scanning the whole list
+    would return an earlier narration ("我来查询…") and present it as the final
+    report. Callers treat an empty return as "no conclusion" and raise.
+    """
+    last_tool_index = -1
+
+    for index, msg in enumerate(messages):
+        role = msg.get('role')
+
+        if role == 'tool':
+            last_tool_index = index
+        elif role == 'user' and str(msg.get('content') or '').startswith('[Tool result from '):
+            last_tool_index = index
+
+    for msg in reversed(messages[last_tool_index + 1:]):
         if msg.get('role') == 'assistant':
             content = msg.get('content')
 
@@ -2467,8 +2639,7 @@ def extract_final_text(messages):
 
 def _run_readonly_agent(messages, api_base_url, api_key, model_name,
                         db_path='', lmstat_path='lmstat', lmstat_bsub_command='',
-                        doc_chunks=None, embedding_model='', embedding_api_base_url='',
-                        embedding_api_key='', debug=False, on_thread_created=None):
+                        debug=False, on_thread_created=None):
     """Run the read-only agent loop synchronously; return (final_text, thread).
 
     Centralizes the AiChatThread construction + error capture shared by every
@@ -2485,11 +2656,7 @@ def _run_readonly_agent(messages, api_base_url, api_key, model_name,
         license_dic={},
         lmstat_path=lmstat_path,
         lmstat_bsub_command=lmstat_bsub_command,
-        doc_chunks=doc_chunks,
         skills=[],
-        embedding_model=embedding_model,
-        embedding_api_base_url=embedding_api_base_url,
-        embedding_api_key=embedding_api_key,
         debug=debug,
         confirm_mode='auto_reject',
         max_tokens=16384,
@@ -2510,6 +2677,15 @@ def _run_readonly_agent(messages, api_base_url, api_key, model_name,
 
     if not final_text and errors:
         raise RuntimeError(errors[-1])
+
+    # A loop that exhausted max_loops without producing any assistant text is
+    # NOT a success: without this check the report renders "done" with only
+    # the data dashboard and no analysis, and the chat view keeps spinning
+    # on "Thinking..." forever
+    if not final_text:
+        raise RuntimeError('LLM did not produce a conclusion within '
+                           f'{thread.max_loops} tool-use loop(s); '
+                           'narrow the question or increase max_loops and retry.')
 
     # Fallback: LLMs occasionally omit the required "分析汇总" section (even
     # when output is short — an instruction-following lapse, not truncation)
@@ -2555,8 +2731,7 @@ def _ensure_summary_section(html_fragment):
 
 def generate_cluster_analyze_report(api_base_url, api_key, model_name, tool='lsf',
                                      db_path='', lmstat_path='lmstat', lmstat_bsub_command='',
-                                     doc_chunks=None, embedding_model='', embedding_api_base_url='',
-                                     embedding_api_key='', debug=False, on_thread_created=None):
+                                     debug=False, on_thread_created=None):
     """
     Headless: collect a cluster snapshot, run the read-only agent loop, return the HTML
     report fragment. Reuses AiChatThread's agent loop synchronously (no QThread.start()).
@@ -2615,7 +2790,7 @@ def generate_cluster_analyze_report(api_base_url, api_key, model_name, tool='lsf
     )
 
     messages = [
-        {"role": "system", "content": CLUSTER_ANALYZE_SYSTEM_PROMPT},
+        {"role": "system", "content": CLUSTER_ANALYZE_SYSTEM_PROMPT + diagnosis_shared_semantics()},
         {"role": "user", "content": user_prompt},
     ]
 
@@ -2629,10 +2804,6 @@ def generate_cluster_analyze_report(api_base_url, api_key, model_name, tool='lsf
         db_path=db_path,
         lmstat_path=lmstat_path,
         lmstat_bsub_command=lmstat_bsub_command,
-        doc_chunks=doc_chunks,
-        embedding_model=embedding_model,
-        embedding_api_base_url=embedding_api_base_url,
-        embedding_api_key=embedding_api_key,
         debug=debug,
         on_thread_created=on_thread_created,
     )
@@ -2656,56 +2827,176 @@ def generate_cluster_analyze_report(api_base_url, api_key, model_name, tool='lsf
     return dashboard_html + '\n' + analyze_html + '\n' + timing_html
 
 
-def resolve_report_dir(report_type):
-    """Return a writable directory for AI reports.
+def _report_owner_name():
+    """Return the login name owning this process's reports, or '' if unsafe.
+
+    Use the uid's own login name rather than getpass.getuser(), which trusts
+    the forgeable LOGNAME/USER environment variables. The name becomes a path
+    component, so reject anything that could escape or alias a directory.
+    """
+    name = ''
+
+    if pwd is not None:
+        try:
+            name = pwd.getpwuid(os.getuid()).pw_name
+        except (KeyError, OSError):
+            name = ''
+
+    if not name:
+        import getpass
+
+        name = getpass.getuser()
+
+    if not name or name in ('.', '..') or '/' in name:
+        return ''
+
+    return name
+
+
+def resolve_report_dir(report_type, cluster=''):
+    """Return this user's writable directory for AI reports.
 
     report_type: 'cluster' / 'user' / 'job' / 'queue'.
-    Returns <ai_db_path>/ai_report/<report_type>/, created 0o1777 so every
-    user can write their own reports. <ai_db_path> is resolved via
-    common_db_path (config_ai.db_path > config.py db_path/ai > <install>/db/ai),
-    which is 0o1777 at the top level — so ordinary users can always create the
-    ai_report subdir (unlike the old <cluster_db_path>/ai_report, which needed
-    write on the 0o755 cluster dir and fell back to /tmp for non-owners).
+    cluster: the LSF cluster the report is about. Reports mix data from the
+    cluster's sampled DBs; on multi-cluster installs a report generated for
+    cluster B must not be listed under cluster A, so the path gains a cluster
+    segment: <ai_db_path>/ai_report/<cluster>/<owner>/<report_type>/. Empty
+    cluster keeps the legacy layout (<ai_db_path>/ai_report/<owner>/...) for
+    callers without cluster context.
 
-    Falls back to a per-user /tmp dir on permission failure so report
-    generation never fails.
+    Returns the report dir, owned by the caller and 0o700 so other users
+    cannot list or read it. Reports contain other users' job names and
+    command lines (bjobs -u all), so they must not be shared. <ai_db_path>
+    is resolved via common_db_path (config_ai.db_path > config.py db_path/ai
+    > <install>/db/ai).
+
+    ai_report/ itself stays 0o1777 so every user can create their own <owner>
+    subdir, so another user could pre-create <owner> as a symlink or as a
+    directory they own to read or redirect our reports. After creating,
+    verify <owner> is a real directory owned by us; otherwise fall through to
+    a per-user /tmp dir.
     """
-    import getpass
     import tempfile
 
     from common import common_config, common_db_path
 
-    config_ai = common_config.load_config('ai')
+    owner = _report_owner_name()
+
+    if not owner:
+        return tempfile.mkdtemp(prefix=f'lsfMonitor_{report_type}_report_')
+
+    config_ai = common_config.load_config_required('ai')
     ai_db = common_db_path.resolve_db_path(config_ai, 'ai')
 
-    candidates = [
-        os.path.join(str(ai_db), 'ai_report', report_type),
-        os.path.join(tempfile.gettempdir(), 'lsfMonitor_' + getpass.getuser(), 'ai_report', report_type),
-    ]
+    # Cluster segment: '' keeps the legacy layout; a cluster name becomes a
+    # path component and gets the same lstat validation as <owner> below
+    cluster_segment = str(cluster or '').strip()
 
-    for report_dir in candidates:
+    if cluster_segment and (cluster_segment in ('.', '..') or '/' in cluster_segment):
+        # Doctored cluster name must not escape the ai_report tree
+        cluster_segment = ''
+
+    # Owner dirs to try in order: shared db tree, then a per-user /tmp tree.
+    # Each shared target also carries its writable-root level: ai_report/ in
+    # both layouts, plus <cluster> when a cluster segment is present
+    if cluster_segment:
+        owner_dirs = [
+            os.path.join(str(ai_db), 'ai_report', cluster_segment, owner),
+            os.path.join(tempfile.gettempdir(), 'lsfMonitor_' + owner, 'ai_report',
+                         cluster_segment, owner),
+        ]
+
+        shared_targets = [
+            (os.path.join(str(ai_db), 'ai_report'),
+             os.path.join(str(ai_db), 'ai_report', cluster_segment)),
+            None,
+        ]
+    else:
+        owner_dirs = [
+            os.path.join(str(ai_db), 'ai_report', owner),
+            os.path.join(tempfile.gettempdir(), 'lsfMonitor_' + owner, 'ai_report', owner),
+        ]
+
+        shared_targets = [(os.path.join(str(ai_db), 'ai_report'),), None]
+
+    for index, owner_dir in enumerate(owner_dirs):
+        report_dir = os.path.join(owner_dir, report_type)
+
         try:
-            # 0o1777 (sticky) so every user can write their own reports but
-            # cannot delete others'. Without it, makedirs defaults to 0o755
-            # and only the first user to create the dir can save reports
-            os.makedirs(report_dir, mode=0o1777, exist_ok=True)
+            # Self-heal every shared level to 1777: makedirs' mode applies to
+            # the leaf only, so ai_report/ would otherwise stay 0755 and lock
+            # other users out of a cluster they have not created yet (F21090).
+            # A 1777 level is necessarily created by whichever user runs
+            # first, so its owner is a normal account — the owner is NOT a
+            # trust signal. Only reject a non-directory (a planted symlink);
+            # reports stay protected by the owner-only <owner> check below.
+            # chmod is best-effort: EPERM just means mode drift we cannot fix.
+            shared_levels = shared_targets[index]
 
-            # chmod in case the dir already existed with a tighter mode
-            os.chmod(report_dir, 0o1777)
+            if shared_levels is not None:
+                for shared_level in shared_levels:
+                    if not os.path.isdir(shared_level):
+                        os.makedirs(shared_level, mode=0o1777, exist_ok=True)
 
-            # makedirs' mode only applies to the leaf (<type>) dir; the
-            # intermediate ai_report dir would be created 0o755 per umask,
-            # blocking other users from creating their own <type> subdir, so
-            # chmod the intermediate level too
-            os.chmod(os.path.dirname(report_dir), 0o1777)
+                    if not stat.S_ISDIR(os.lstat(shared_level).st_mode):
+                        raise PermissionError(f'shared level is not a directory: {shared_level}')
 
-            if os.access(report_dir, os.W_OK):
-                return report_dir
+                    try:
+                        os.chmod(shared_level, 0o1777)
+                    except OSError:
+                        pass
+
+            os.makedirs(owner_dir, mode=0o700, exist_ok=True)
+
+            # ai_report/ is 1777, so another user can pre-create <owner> as a
+            # symlink or a directory they own. Verify <owner> is a real
+            # directory owned by us BEFORE chmod (which follows symlinks) or
+            # creating anything below it, so a doctored <owner> cannot
+            # redirect our reports elsewhere
+            owner_info = os.lstat(owner_dir)
+
+            if not stat.S_ISDIR(owner_info.st_mode) or owner_info.st_uid != os.getuid():
+                continue
+
+            os.makedirs(report_dir, mode=0o700, exist_ok=True)
+
+            report_info = os.lstat(report_dir)
+
+            if not stat.S_ISDIR(report_info.st_mode) or report_info.st_uid != os.getuid():
+                continue
         except Exception:
             continue
 
+        # chmod best-effort: we own both dirs (just verified), so this
+        # normally succeeds and repairs mode drift; it must not push to /tmp
+        for path in (owner_dir, report_dir):
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+
+        if os.access(report_dir, os.W_OK):
+            return report_dir
+
     # Last resort: a unique temp dir, which mkdtemp guarantees is writable
     return tempfile.mkdtemp(prefix=f'lsfMonitor_{report_type}_report_')
+
+
+def write_report_file(path, text):
+    """Write an owner-only report file without following a symlink.
+
+    The report directory is 0o700 and owned by the caller, but O_NOFOLLOW
+    still refuses a symlink planted at the predictable report name (e.g. by a
+    stale pre-existing file) instead of writing through to another target.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write(text)
+
+    # 0o600: owner-only; chmod again in case a restrictive umask or a
+    # pre-existing 0o644 file left it more permissive
+    os.chmod(path, 0o600)
 
 
 def wrap_html_report(content, heading='集群分析报告', meta_line=''):
@@ -2782,7 +3073,7 @@ def wrap_html_report(content, heading='集群分析报告', meta_line=''):
     # Keep only nav items whose section actually appears in the content (LLM
     # skips states with zero jobs, so their h2 won't exist — don't show dead
     # nav links)
-    _present_ids = set(_re.findall(r'<h2[^>]*id="([^"]+)"', content))
+    _present_ids = set(_re.findall(r'<h[23][^>]*id="([^"]+)"', content))
     nav_items = [(label, hid, sub) for label, hid, sub in nav_items if hid in _present_ids]
 
     # Click-to-sort for tables marked .sortable: numeric columns sort by value,
@@ -2924,6 +3215,7 @@ document.querySelectorAll('td.cmd-cell').forEach(function (cell) {
     nav_html = '\n'.join(nav_lines)
 
     return f"""<!DOCTYPE html>
+
 <html>
 <head>
 <meta charset="utf-8">
@@ -3180,12 +3472,6 @@ Produce ONLY the analysis sections defined below (one per job status that has jo
 3. **Executable solutions**: every "问题解决" must be a concrete, actionable directive and state explicitly whether the 用户 should act (e.g. resubmit with more mem/slots, fix command, kill hung job) or the 系统管理员 should act (e.g. queue config, host load, license shortage). When data supports a specific value, give it (e.g. "resubmit with -R rusage[mem=921600]", "bkill 12345"); when no concrete value can be derived, give a directional suggestion grounded in the observed pattern rather than a vague "优化资源". Never fabricate numbers you cannot tie to input (A)/(B). Commands/config go in <pre><code>…</code></pre>.
 4. Reply in Chinese (中文).
 
-## closed_Busy knowledge (common pitfall)
-
-- closed_Busy is LSF automatic load control: hosts auto-close under high load and auto-reopen when resources free up — it **cannot** be recovered with `badmin hopen`.
-- Only closed_Admin (manually closed by an admin) can be recovered with `badmin hopen`.
-- In "系统管理员 TODO", do NOT suggest `badmin hopen` for closed_Busy hosts.
-
 ## Output format
 
 Emit raw HTML fragment ONLY (no <html>/<body>, no markdown fences, no <h1>). Do NOT wrap section bodies in HTML comments. Do NOT repeat the 作业概览 data section.
@@ -3243,12 +3529,17 @@ def _collect_user_jobs_data(user, tool='lsf'):
     from concurrent.futures import ThreadPoolExecutor
 
     def _run(cmd):
-        try:
-            rc, out, err = common.run_command(cmd)
+        """Return (ok, stdout_bytes); ok is False when the command failed.
 
-            return out.decode('utf-8', 'ignore') if out else ''
+        A failed bjobs (timeout / LSF unreachable / non-zero rc) must not be
+        mistaken for "this user has no jobs".
+        """
+        try:
+            rc, out, err = common.run_command(cmd, timeout=COMMAND_TIMEOUT)
+
+            return rc == 0, (out if out else b'')
         except Exception:
-            return ''
+            return False, b''
 
     user_q = shlex.quote(user)
     commands = {
@@ -3261,13 +3552,20 @@ def _collect_user_jobs_data(user, tool='lsf'):
 
     with ThreadPoolExecutor(max_workers=3) as ex:
         futures = {k: ex.submit(_run, c) for k, c in commands.items()}
-        raw = {k: f.result(timeout=120) for k, f in futures.items()}
+        results = {k: f.result(timeout=120) for k, f in futures.items()}
 
-    # Parse the -UF output into a per-job dict via common_lsf
+    collect_ok = all(ok for ok, _ in results.values())
+    raw = {k: out for k, (_, out) in results.items()}
+
+    # Parse the -UF output into a per-job dict via common_lsf. Reuse the
+    # already-fetched raw['detail_uf'] (bytes) instead of re-running bjobs;
+    # running it twice both wastes time and can observe different job states
+    # between the two runs.
     try:
         from common import common_lsf
 
-        jobs_detail = common_lsf.get_bjobs_uf_info(commands['detail_uf'])
+        jobs_detail = common_lsf.get_bjobs_uf_info(commands['detail_uf'], pre_stdout=raw['detail_uf'],
+                                                   timeout=COMMAND_TIMEOUT)
     except Exception:
         jobs_detail = {}
 
@@ -3277,7 +3575,7 @@ def _collect_user_jobs_data(user, tool='lsf'):
     host_load = {}
 
     try:
-        lsload_dic = common_lsf.get_lsload_info('lsload -l')
+        lsload_dic = common_lsf.get_lsload_info('lsload -l', timeout=COMMAND_TIMEOUT)
         hosts = lsload_dic.get('HOST_NAME', [])
 
         for i, host in enumerate(hosts):
@@ -3294,8 +3592,9 @@ def _collect_user_jobs_data(user, tool='lsf'):
 
     return {
         'user': user,
-        'overview_text': raw['overview'],
-        'pending_reasons': _aggregate_pending_reasons(commands['pending'], top_n=8),
+        'collect_ok': collect_ok,
+        'overview_text': raw['overview'].decode('utf-8', 'ignore'),
+        'pending_reasons': _aggregate_pending_reasons(commands['pending'], top_n=8, pre_text=raw['pending'].decode('utf-8', 'ignore')),
         'jobs_detail': jobs_detail,
         'host_load': host_load,
     }
@@ -3316,8 +3615,9 @@ def compute_user_metrics(user, raw_data):
       - idle_buckets: {bucket_label: count}
     No 'slow' verdict — that's the LLM's job; this only supplies objective numbers.
     """
-    from collections import Counter
     import time as _time
+    from collections import Counter
+    from common import common_lsf
 
     jobs_detail = raw_data.get('jobs_detail', {}) or {}
     host_load = raw_data.get('host_load', {}) or {}
@@ -3338,34 +3638,11 @@ def compute_user_metrics(user, raw_data):
     def _bjobs_uf_to_seconds(t):
         """Parse 'Mon Oct 26 17:43:07' (no year) to epoch seconds.
 
-        Reuses the year-prepending + future-rollback pattern from
-        common_lsf.switch_bjobs_uf_time but returns seconds (int) or None.
+        Locale-independent (Qt sets LC_ALL from the environment; strptime
+        "%b" would fail for English months under a non-English LANG). The
+        year-1 rollback for future-dated starts lives in the helper.
         """
-        if not t or t == 'N/A':
-            return None
-
-        parts = t.split()
-
-        if len(parts) < 4:
-            return None
-
-        import datetime as _dt
-
-        year = _dt.date.today().year
-
-        try:
-            sec = _time.mktime(_time.strptime(f'{year} {parts[1]} {parts[2]} {parts[3]}', '%Y %b %d %H:%M:%S'))
-        except Exception:
-            return None
-
-        # If in the future, the job actually started last year
-        if sec > now_sec:
-            try:
-                sec = _time.mktime(_time.strptime(f'{year - 1} {parts[1]} {parts[2]} {parts[3]}', '%Y %b %d %H:%M:%S'))
-            except Exception:
-                return None
-
-        return int(sec)
+        return common_lsf.bjobs_uf_seconds(t)
 
     def _queue_bucket(queue):
         q = queue or '(no queue)'
@@ -3614,6 +3891,7 @@ def compute_user_metrics(user, raw_data):
 
     return {
         'user': user,
+        'collect_ok': raw_data.get('collect_ok', True),
         'status_counts': dict(status_counts),
         'queue_summary': queue_summary,
         'total_jobs': sum(status_counts.values()),
@@ -3631,46 +3909,6 @@ def compute_user_metrics(user, raw_data):
     }
 
 
-# Chinese explanations for common LSF pending reasons (best-effort mapping)
-# Currently unused — kept as reference data for future dashboard rendering
-_PEND_REASON_CN = {
-    'Job slot requirement not satisfied': '无空闲 slot，资源不足',
-    'Host load threshold exceeded': '主机负载超阈值',
-    'Queue resource requirements not satisfied': '队列资源需求未满足',
-    'Job requirements for resource not satisfied': '作业资源需求未满足',
-    'Not enough hosts to run the job': '可用主机不足',
-    "Queue's execution host requirements not satisfied": '队列执行主机需求未满足',
-    "Job's requirements for execution host not satisfied": '执行主机需求未满足',
-    'Memory requirements not satisfied': '内存需求未满足',
-    'Jobslot limit reached': '已达作业 slot 上限',
-    'Run limit exceeded': '运行时长超限',
-    'License not available': 'License 不可用',
-    'No eligible hosts': '无合格主机',
-    'Job deadline has been reached': '作业截止时间已到',
-    'Dependency not satisfied': '依赖未满足',
-    'Waiting for dispatch condition': '等待调度条件',
-    'Waiting for resource reservation': '等待资源预约',
-    'Not enough slots to satisfy the job': '空闲 slot 不足',
-}
-
-# Chinese explanations for common (exit_code, term_signal) combos
-_EXIT_CODE_CN = {
-    ('0', ''): '正常完成',
-    ('1', ''): '通用错误（命令返回 1）',
-    ('2', ''): '命令错误（参数/语法错误）',
-    ('126', ''): '命令不可执行（权限不足）',
-    ('127', ''): '命令未找到',
-    ('130', 'TERM'): '被 Ctrl-C 终止',
-    ('137', 'TERM'): '被 kill 终止（可能 OOM 或超时）',
-    ('137', 'KILL'): '被 SIGKILL 强制终止（可能 OOM Killer）',
-    ('139', 'SEGV'): '段错误（内存访问非法）',
-    ('134', 'ABRT'): '程序异常中止（assert/abort）',
-    ('136', 'FPE'): '浮点异常（除零等）',
-    ('143', 'TERM'): '被 SIGTERM 终止（bkill 默认方式）',
-    ('1', 'TERM'): '被终止且返回错误',
-}
-
-
 def render_user_dashboard(metrics):
     """Render the deterministic "作业画像" + "作业概览" HTML sections from user
     metrics.
@@ -3682,9 +3920,6 @@ def render_user_dashboard(metrics):
 
     def esc(value):
         return _html.escape(str(value))
-
-    def num(value):
-        return 'N/A' if value is None else str(value)
 
     def card(value, label, cls='', sub=''):
         klass = ('card ' + cls).strip()
@@ -3720,7 +3955,11 @@ def render_user_dashboard(metrics):
     # ---- Banner: health verdict ----
     long_run = len(metrics.get('long_run_jobs', []))
 
-    if exit_n > 0 or long_run > 0:
+    if not metrics.get('collect_ok', True):
+        # bjobs failed (timeout / LSF unreachable): an empty snapshot is not
+        # evidence of a healthy account.
+        banner_cls, verdict = 'warn', '作业数据采集失败（bjobs 无响应或无权限），本报告不代表作业真实状态'
+    elif exit_n > 0 or long_run > 0:
         banner_cls, verdict = 'bad', '用户作业存在异常，建议尽快处理'
     elif pend_n > 0 or susp_n > 0:
         banner_cls, verdict = 'warn', '用户作业存在需关注项'
@@ -3985,8 +4224,7 @@ def _user_snapshot_text(raw_data, metrics):
 
 def generate_user_jobs_report(api_base_url, api_key, model_name, user, tool='lsf',
                               db_path='', lmstat_path='lmstat', lmstat_bsub_command='',
-                              doc_chunks=None, embedding_model='', embedding_api_base_url='',
-                              embedding_api_key='', cluster='', debug=False,
+                              cluster='', debug=False,
                               on_thread_created=None):
     """
     Headless: collect a user's jobs snapshot, run the read-only agent loop, return
@@ -4000,13 +4238,18 @@ def generate_user_jobs_report(api_base_url, api_key, model_name, user, tool='lsf
     raw_data = _collect_user_jobs_data(user, tool=tool)
     metrics = compute_user_metrics(user, raw_data=raw_data)
     dashboard_html = render_user_dashboard(metrics)
-
     sc = metrics.get('status_counts', {})
+    collect_warning = ''
+
+    if not metrics.get('collect_ok', True):
+        collect_warning = ('- 数据采集：失败（bjobs 无响应或无权限）。作业计数为 0 不代表该用户没有作业，'
+                           "禁止据此判定用户作业健康，只能说明本次采集失败。\n")
 
     metrics_text = (
         "已由系统精确计算的权威指标（请直接引用，禁止重新估算或推翻）：\n"
         f"- 用户：{user}\n"
-        f"- 作业总数：{metrics.get('total_jobs')}"
+        + collect_warning
+        + f"- 作业总数：{metrics.get('total_jobs')}"
         f"（RUN={sc.get('RUN', 0)}, PEND={sc.get('PEND', 0)}, DONE={sc.get('DONE', 0)}, EXIT={sc.get('EXIT', 0)}）\n"
         "- PEND 原因 top："
         + '; '.join(f"{r['reason']}({r['count']})" for r in metrics.get('pending_reasons', []))
@@ -4033,7 +4276,7 @@ def generate_user_jobs_report(api_base_url, api_key, model_name, user, tool='lsf
     )
 
     messages = [
-        {"role": "system", "content": USER_ANALYZE_SYSTEM_PROMPT},
+        {"role": "system", "content": USER_ANALYZE_SYSTEM_PROMPT + diagnosis_shared_semantics()},
         {"role": "user", "content": user_prompt},
     ]
 
@@ -4047,10 +4290,6 @@ def generate_user_jobs_report(api_base_url, api_key, model_name, user, tool='lsf
         db_path=db_path,
         lmstat_path=lmstat_path,
         lmstat_bsub_command=lmstat_bsub_command,
-        doc_chunks=doc_chunks,
-        embedding_model=embedding_model,
-        embedding_api_base_url=embedding_api_base_url,
-        embedding_api_key=embedding_api_key,
         debug=debug,
         on_thread_created=on_thread_created,
     )
@@ -4097,17 +4336,12 @@ Produce ONLY two sections — <h2>状态分析</h2> and <h2>分析汇总</h2> �
 
 - **PEND**: analyze why the job is queuing (from pending_reasons). Is it user-side (too many resources requested, runlimit, dependency) or cluster-side (queue full, host unavail, license short)? Suggest how to speed up dispatch.
 - **RUN**: analyze performance — is idle_factor low (CPU idle)? Is host load high (ut/r1m/mem tight)? Is memory near limit? If runtime > 14 days, mention it as "运行时间较长" (NOT "zombie" unless there's concrete evidence the job is stuck). If the job uses EDA license, use query_license_info to check. Each finding cites concrete numbers + job_id. Compare runtime to RUNLIMIT only if RUNLIMIT data is available, and only say "接近" when runtime > 80% of RUNLIMIT.
+  **进程状态佐证**：当 idle_factor 很低或作业疑似卡住时，调用 `trace_process(job_id=<jobid>)` 查看执行主机上的实时进程树与 STAT：存在 `R` 状态进程说明进程在计算（可能是 EDA 工具内部单线程或处于长阶段），全部为 `S` 说明进程在等待 I/O、锁、license 或网络；结合 COMMAND 列指出具体卡在哪个进程，并在报告中引用该证据。作业不是 RUN 状态时该工具会返回错误，不要据此下结论。
 - **EXIT**: analyze failure — exit_code + term_signal pattern. TERM_EXTERNAL_SIGNAL 或类似信号表示作业被 LSF 外部信号终止，可能原因包括：(1) 操作系统 OOM killer（检查 max_mem 是否接近或超过主机内存）; (2) early_oom_killer 等第三方工具; (3) 其他系统进程发送信号。若 max_mem 较高，疑似 OOM。
-  验证 OOM 疑似：调用 run_command 执行 `bmonitor_cli db host-load <exec_host> --days N`（exec_host 为作业执行主机，N 为 job 退出时间距今的天数，向上取整，如距今 2 天则 --days 2），查看 job 退出时间点附近的主机负载时序，重点关注 avail mem（可用内存）——如果 job 退出前 avail mem 很低（接近 0 或远低于正常水平），则很可能是 OOM 导致的。如需查内核 OOM 日志，提示用户在执行主机上执行 `dmesg | grep -i "oom" | tail -20`（AI 不直接 ssh）。引用 max_mem / exit_code / term_signal + 主机内存时序数据 + 推断依据。
+  验证 OOM 疑似：调用 run_command 执行 `bmonitor_cli host-load <exec_host> --days N`（exec_host 为作业执行主机，N 为 job 退出时间距今的天数，向上取整，如距今 2 天则 --days 2），查看 job 退出时间点附近的主机负载时序，重点关注 avail mem（可用内存）——如果 job 退出前 avail mem 很低（接近 0 或远低于正常水平），则很可能是 OOM 导致的。如需查内核 OOM 日志，提示用户在执行主机上执行 `dmesg | grep -i "oom" | tail -20`（AI 不直接 ssh）。引用 max_mem / exit_code / term_signal + 主机内存时序数据 + 推断依据。
   **主动查看错误日志**：作业信息中有 CWD 和 Command 字段。如果是应用层错误（exit code 1/2 等），应主动调用 run_command 查看作业的错误日志或输出文件，而不是让用户自己去查。常见做法：(1) 在 CWD 目录下找 .log/.err/.out/.rpt 文件; (2) 用 `bjobs -l <jobid>` 查看 LSF 日志中的退出详情; (3) 按验证/仿真工具定位日志：Cadence vManager 查 session 目录及 debug_logs/*.err；Synopsys VCS 查 vcs.log/simv.log；Cadence Xcelium/xrun 查 xrun.log/xmsim.log 及 xcelium.d/；Siemens Questa/ModelSim 查 transcript；JasperGold 查 jg.log/proof.*；通用再查 make.log、nohup.out 及其它 *.log。把查到的错误信息直接写进报告，不要只说"用户应检查错误日志"。
 - **DONE**: brief confirmation that the job completed normally; mention runtime objectively (e.g. "运行 3 天完成") without judgment.
 - **Other states** (SUSP/UNKWN/WAIT/ZOMBI/PROV): explain what the state means, why the job is in it, whether action is needed (resume/kill).
-
-## closed_Busy knowledge (common pitfall)
-
-- closed_Busy 是 LSF 自动行为：主机负载过高时 LSF 自动将主机状态设为 closed_Busy，停止接收新作业。这不是管理员手动关闭的，管理员也不能用 badmin hopen 恢复 closed_Busy 的主机——等服务器资源充足（负载降低）后会自动恢复 open。
-- closed_Admin 才是管理员手动关闭的（可用 badmin hopen 恢复）。
-- 在系统管理员 TODO 中，不要建议 badmin hopen closed_Busy 的主机，应说明"closed_Busy 是 LSF 负载自动管控，等资源释放后自动恢复"。
 
 ## LSF memory unit knowledge
 
@@ -4174,7 +4408,9 @@ def _query_finished_job_detail(db_path, jobid):
         return {}
 
     key_list = ['job', 'job_name', 'user', 'status', 'queue', 'started_time',
-                'finished_time', 'max_mem', 'avg_mem', 'rusage_mem', 'exit_code', 'command']
+                'finished_time', 'submitted_time', 'max_mem', 'avg_mem', 'rusage_mem',
+                'exit_code', 'term_signal', 'command', 'cwd',
+                'processors_requested', 'started_on', 'cpu_time', 'idle_factor']
 
     db_files = sorted([f for f in os.listdir(job_db_dir) if f.endswith('.db')], reverse=True)
 
@@ -4182,8 +4418,10 @@ def _query_finished_job_detail(db_path, jobid):
         db_file_path = os.path.join(job_db_dir, db_file)
 
         try:
+            # No key_list: older job DBs predate some columns, and an unknown
+            # key makes get_sql_table_data return nothing at all
             data_dic = common_sqlite3.get_sql_table_data(
-                db_file_path, '', 'job', key_list=key_list,
+                db_file_path, '', 'job',
                 select_condition='WHERE job=?', select_params=[str(jobid)])
 
             if data_dic and data_dic.get('job'):
@@ -4205,7 +4443,8 @@ def _collect_job_data(jobid, tool='lsf', db_path=''):
     try:
         from common import common_lsf
 
-        jobs_detail = common_lsf.get_bjobs_uf_info(f'bjobs -UF -a {jobid_q}')
+        jobs_detail = common_lsf.get_bjobs_uf_info(f'bjobs -UF -a {jobid_q}',
+                                                   timeout=COMMAND_TIMEOUT)
     except Exception:
         pass
 
@@ -4226,12 +4465,17 @@ def _collect_job_data(jobid, tool='lsf', db_path=''):
     mem_curve = []
 
     try:
-        rc, out, err = common.run_command(f'bmonitor_cli db job-mem {jobid_q} --days 7')
+        rc, out, err = common.run_command(f'bmonitor_cli db job-mem {jobid_q} --days 7', timeout=COMMAND_TIMEOUT)
 
         if rc == 0 and out:
             import json as _json
 
             data = _json.loads(out.decode('utf-8', 'ignore'))
+
+            # bmonitor_cli db job-mem returns {"jobid":..., "data":[...]};
+            # older callers returned the raw list.
+            if isinstance(data, dict):
+                data = data.get('data') or []
 
             if isinstance(data, list):
                 mem_curve = data[:200]
@@ -4247,7 +4491,8 @@ def _collect_job_data(jobid, tool='lsf', db_path=''):
         try:
             from common import common_lsf
 
-            lsload_dic = common_lsf.get_lsload_info(f'lsload -l {shlex.quote(exec_host)}')
+            lsload_dic = common_lsf.get_lsload_info(f'lsload -l {shlex.quote(exec_host)}',
+                                                    timeout=COMMAND_TIMEOUT)
             hosts = lsload_dic.get('HOST_NAME', [])
 
             if hosts:
@@ -4269,7 +4514,8 @@ def _collect_job_data(jobid, tool='lsf', db_path=''):
         try:
             from common import common_lsf
 
-            lshosts_dic = common_lsf.get_lshosts_info(f'lshosts -w {shlex.quote(exec_host)}')
+            lshosts_dic = common_lsf.get_lshosts_info(f'lshosts -w {shlex.quote(exec_host)}',
+                                                      timeout=COMMAND_TIMEOUT)
             hosts = lshosts_dic.get('HOST_NAME', [])
 
             if hosts:
@@ -4296,6 +4542,8 @@ def compute_job_metrics(jobid, raw_data):
     """Extract structured metrics from raw job data."""
     import time as _time
 
+    from common import common_lsf
+
     detail = raw_data.get('job_detail', {}) or {}
     status = (detail.get('status') or '').upper()
 
@@ -4304,28 +4552,12 @@ def compute_job_metrics(jobid, raw_data):
     runtime_seconds = None
 
     def _parse_bjobs_time(t):
-        """Parse 'Mon Sep 4 06:30:00' (no year) to epoch seconds or None."""
-        if not t or t == 'N/A':
-            return None
+        """Parse 'Mon Sep 4 06:30:00' (no year) to epoch seconds or None.
 
-        parts = t.split()
-
-        if len(parts) < 4:
-            return None
-
-        import datetime as _dt
-
-        year = _dt.date.today().year
-
-        try:
-            sec = _time.mktime(_time.strptime(f'{year} {parts[1]} {parts[2]} {parts[3]}', '%Y %b %d %H:%M:%S'))
-
-            if sec > _time.time():
-                sec = _time.mktime(_time.strptime(f'{year - 1} {parts[1]} {parts[2]} {parts[3]}', '%Y %b %d %H:%M:%S'))
-
-            return int(sec)
-        except Exception:
-            return None
+        Locale-independent (Qt sets LC_ALL from the environment; strptime
+        "%b" would fail for English months under a non-English LANG).
+        """
+        return common_lsf.bjobs_uf_seconds(t)
 
     # Runtime: for RUN jobs = now - started; for EXIT/DONE = finished - started
     start_sec = _parse_bjobs_time(started_time)
@@ -4372,25 +4604,8 @@ def render_job_dashboard(metrics):
     """Render the deterministic '作业信息' HTML section for a single job."""
     import html as _html
 
-    def _parse_pct(s):
-        """Parse '85%' → 85.0, return None on failure."""
-        if not s:
-            return None
-
-        try:
-            return float(re.match(r'([\d.]+)', str(s)).group(1))
-        except Exception:
-            return None
-
     def esc(value):
         return _html.escape(str(value))
-
-    def card(value, label, cls='', sub=''):
-        klass = ('card ' + cls).strip()
-        sub_html = f'<div class="sub">{esc(sub)}</div>' if sub else ''
-
-        return (f'<div class="{klass}"><div class="val">{esc(value)}</div>'
-                f'<div class="lab">{esc(label)}</div>{sub_html}</div>')
 
     def _fmt_rt(seconds):
         """Format runtime: omit 0d, e.g. 3600 -> '1h', 90000 -> '1d1h'."""
@@ -4415,7 +4630,9 @@ def render_job_dashboard(metrics):
     parts = []
 
     # ---- Banner ----
-    if status == 'EXIT':
+    if not status:
+        banner_cls, verdict = 'warn', f'作业 {jobid} 信息采集失败或已过期，本报告不代表作业真实状态'
+    elif status == 'EXIT':
         banner_cls, verdict = 'bad', f'作业 {jobid} 已异常退出'
     elif status == 'PEND':
         banner_cls, verdict = 'warn', f'作业 {jobid} 正在排队'
@@ -4650,7 +4867,7 @@ def _job_snapshot_text(metrics):
     lines = [f"Job ID: {metrics.get('jobid', '')}"]
 
     for label, key in [('Status', 'status'), ('Queue', 'queue'), ('User', 'user'),
-                       ('Command', 'command'), ('CPU Time', 'cpu_time'),
+                       ('CWD', 'cwd'), ('Command', 'command'), ('CPU Time', 'cpu_time'),
                        ('Idle Factor', 'idle_factor'), ('Max Mem', 'max_mem'),
                        ('Slots', 'processors_requested'), ('Started', 'started_time'),
                        ('Finished', 'finished_time'), ('Exit Code', 'exit_code'),
@@ -4690,8 +4907,7 @@ def _job_snapshot_text(metrics):
 
 def generate_job_analyze_report(api_base_url, api_key, model_name, jobid, tool='lsf',
                                 db_path='', lmstat_path='lmstat', lmstat_bsub_command='',
-                                doc_chunks=None, embedding_model='', embedding_api_base_url='',
-                                embedding_api_key='', cluster='', debug=False,
+                                cluster='', debug=False,
                                 on_thread_created=None):
     """Headless: collect a job snapshot, run the read-only agent loop, return HTML."""
     from PyQt5.QtCore import QCoreApplication
@@ -4718,7 +4934,7 @@ def generate_job_analyze_report(api_base_url, api_key, model_name, jobid, tool='
         lsf_unit = 'MB'
 
     messages = [
-        {"role": "system", "content": JOB_ANALYZE_SYSTEM_PROMPT.replace('{lsf_unit}', lsf_unit)},
+        {"role": "system", "content": JOB_ANALYZE_SYSTEM_PROMPT.replace('{lsf_unit}', lsf_unit) + diagnosis_shared_semantics()},
         {"role": "user", "content": user_prompt},
     ]
 
@@ -4730,10 +4946,6 @@ def generate_job_analyze_report(api_base_url, api_key, model_name, jobid, tool='
         db_path=db_path,
         lmstat_path=lmstat_path,
         lmstat_bsub_command=lmstat_bsub_command,
-        doc_chunks=doc_chunks,
-        embedding_model=embedding_model,
-        embedding_api_base_url=embedding_api_base_url,
-        embedding_api_key=embedding_api_key,
         debug=debug,
         on_thread_created=on_thread_created,
     )
@@ -4783,12 +4995,6 @@ Produce ONLY two sections — <h2>队列问题</h2> and <h2>分析汇总</h2> �
 5. **Executable solutions**: every "问题解决" must give a concrete, actionable directive and state explicitly whether the 系统管理员 or the 用户 should act. When data supports a specific value, give it (e.g. "raise JL/U 50→100", "resubmit with -R rusage[mem=921600]", "bsub -q normal -R ..."); when no concrete value can be derived, give a directional suggestion grounded in the observed pattern. Never fabricate numbers you cannot tie to input (A)/(B). Commands/config in <pre><code>…</code></pre>.
 6. Reply in Chinese (中文).
 
-## closed_Busy knowledge (common pitfall)
-
-- closed_Busy is LSF automatic load control: hosts auto-close under high load and auto-reopen when resources free up — it **cannot** be recovered with `badmin hopen`.
-- Only closed_Admin (manually closed by an admin) can be recovered with `badmin hopen`.
-- In "系统管理员 TODO", do NOT suggest `badmin hopen` for closed_Busy member hosts.
-
 ## Output format
 
 Emit raw HTML fragment ONLY (no <html>/<body>, no markdown fences, no <h1>). Output EXACTLY these two sections, in order:
@@ -4828,7 +5034,7 @@ Emit raw HTML fragment ONLY (no <html>/<body>, no markdown fences, no <h1>). Out
 """
 
 
-def _collect_queue_data(queue, tool='lsf'):
+def _collect_queue_data(queue):
     """Collect one queue's snapshot (config/limits, member hosts, load, jobs, pend reasons)."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from common import common_lsf
@@ -4842,20 +5048,25 @@ def _collect_queue_data(queue, tool='lsf'):
             return key, error
 
     tasks = [
-        ('bqueues', common_lsf.get_bqueues_info),
-        ('queue_host', common_lsf.get_queue_host_info),
-        ('bhosts', common_lsf.get_bhosts_info),
-        ('lsload', lambda: common_lsf.get_lsload_info(command='lsload -l' if tool == 'openlava' else 'lsload')),
+        ('bqueues', lambda: common_lsf.get_bqueues_info(timeout=COMMAND_TIMEOUT)),
+        ('queue_host', lambda: common_lsf.get_queue_host_info(timeout=COMMAND_TIMEOUT)),
+        ('bhosts', lambda: common_lsf.get_bhosts_info(timeout=COMMAND_TIMEOUT)),
+        ('lshosts', lambda: common_lsf.get_lshosts_info(timeout=COMMAND_TIMEOUT)),
+        ('lsload', lambda: common_lsf.get_lsload_info(timeout=COMMAND_TIMEOUT)),
         # bjobs defaults to the current user only; -u all is required to see
         # the full set of PEND/RUN jobs
         ('pending_reasons', lambda: _aggregate_pending_reasons(f'bjobs -u all -q {queue_q} -p', top_n=8)),
+        # Job counts come from bjobs rows, not bqueues' task totals (see
+        # _count_jobs_by_status); collected here so the report does not issue a
+        # second, later snapshot just for counting.
+        ('bjobs', lambda: common_lsf.get_bjobs_info(timeout=COMMAND_TIMEOUT)),
         ('jobs_overview', lambda: _render_command_output(f'bjobs -u all -q {queue_q} -a -w', 120)),
         ('bqueues_l', lambda: _render_command_output(f'bqueues -l {queue_q}', 200)),
     ]
 
     results_dict = {}
 
-    with ThreadPoolExecutor(max_workers=7) as executor:
+    with ThreadPoolExecutor(max_workers=8) as executor:
         futures_list = [executor.submit(_safe, key, func) for key, func in tasks]
 
         for future in as_completed(futures_list):
@@ -4865,7 +5076,7 @@ def _collect_queue_data(queue, tool='lsf'):
     return results_dict
 
 
-def compute_queue_metrics(queue, raw_data):
+def compute_queue_metrics(queue, raw_data, cluster=''):
     """Compute exact per-queue metrics from the raw snapshot (mirrors compute_cluster_metrics)."""
     metrics = {
         'queue': queue,
@@ -4919,7 +5130,28 @@ def compute_queue_metrics(queue, raw_data):
         metrics['jobs_run'] = _lsf_int(cell('RUN'))
         metrics['jobs_pend'] = _lsf_int(cell('PEND'))
         metrics['jobs_susp'] = _lsf_int(cell('SUSP'))
+        metrics['tasks_run'] = metrics['jobs_run']
+        metrics['tasks_pend'] = metrics['jobs_pend']
         njobs = _lsf_int(cell('NJOBS')) or 0
+
+        # Queue rows, like the cluster totals, must be JOB counts: bqueues'
+        # RUN/PEND/SUSP are task counts (see _count_jobs_by_status). All three
+        # are switched together so the 运行/排队/挂起 line stays one unit.
+        from common import common_lsf
+        _, bjobs_queue_counters = _count_jobs_by_status(
+            _bjobs_source(raw_data, common_lsf))
+        queue_counter = bjobs_queue_counters.get(queue)
+
+        if queue_counter is not None:
+            metrics['jobs_run'] = queue_counter.get('RUN', 0)
+            metrics['jobs_pend'] = queue_counter.get('PEND', 0)
+            metrics['jobs_susp'] = queue_counter.get('USUSP', 0) + queue_counter.get('SSUSP', 0) \
+                + queue_counter.get('PSUSP', 0)
+            metrics['jobs_run_source'] = 'bjobs'
+
+        # pend_rate mixes pend over njobs: keep both sides on the same unit
+        if metrics.get('jobs_run_source') == 'bjobs':
+            njobs = metrics['jobs_run'] + metrics['jobs_pend'] + metrics['jobs_susp']
 
         if njobs > 0:
             metrics['pend_rate'] = round((metrics['jobs_pend'] or 0) * 100 / njobs, 1)
@@ -4994,6 +5226,15 @@ def compute_queue_metrics(queue, raw_data):
 
     if member_hosts_list:
         metrics['slots_total'] = slots_total
+
+        # Both branches are member-host utilization at whole-host scope, not
+        # queue-specific: bhosts NJOBS counts every job on the host regardless
+        # of queue, and utilization.db's slot column is sampled from the same
+        # bhosts NJOBS/MAX. util_slot is always computed from the live bhosts
+        # NJOBS sum, same as slots_used/slots_idle in the same table — the
+        # sampled mean of per-host percentages times slots_total is only
+        # equal to the true sum when every host has the same MAX (mixed
+        # fleets make the mean-based number contradict the used/idle rows).
         metrics['slots_used'] = slots_used
         metrics['slots_idle'] = slots_total - slots_used
 
@@ -5024,7 +5265,7 @@ def compute_queue_metrics(queue, raw_data):
             return None
 
         try:
-            m = re.match(r'([\d.]+)\s*([KMGT]?B?)(?:ytes)?', str(s), re.I)
+            m = re.match(r'([\d.]+)\s*[_]?([KMGT]?B?)(?:ytes)?', str(s), re.I)
 
             if not m:
                 return None
@@ -5317,8 +5558,7 @@ def _queue_snapshot_text(raw_data, metrics):
 
 def generate_queue_analyze_report(api_base_url, api_key, model_name, queue, tool='lsf',
                                   db_path='', lmstat_path='lmstat', lmstat_bsub_command='',
-                                  doc_chunks=None, embedding_model='', embedding_api_base_url='',
-                                  embedding_api_key='', cluster='', debug=False,
+                                  cluster='', debug=False,
                                   on_thread_created=None):
     """Headless: collect one queue's snapshot, run the read-only agent loop, return HTML."""
     from PyQt5.QtCore import QCoreApplication
@@ -5326,8 +5566,8 @@ def generate_queue_analyze_report(api_base_url, api_key, model_name, queue, tool
     if QCoreApplication.instance() is None:
         generate_queue_analyze_report._app = QCoreApplication([])
 
-    raw_data = _collect_queue_data(queue, tool=tool)
-    metrics = compute_queue_metrics(queue, raw_data=raw_data)
+    raw_data = _collect_queue_data(queue)
+    metrics = compute_queue_metrics(queue, raw_data=raw_data, cluster=cluster)
     dashboard_html = render_queue_dashboard(metrics)
 
     states = metrics.get('host_states', {})
@@ -5359,7 +5599,7 @@ def generate_queue_analyze_report(api_base_url, api_key, model_name, queue, tool
     )
 
     messages = [
-        {"role": "system", "content": QUEUE_ANALYZE_SYSTEM_PROMPT},
+        {"role": "system", "content": QUEUE_ANALYZE_SYSTEM_PROMPT + diagnosis_shared_semantics()},
         {"role": "user", "content": user_prompt},
     ]
 
@@ -5371,10 +5611,6 @@ def generate_queue_analyze_report(api_base_url, api_key, model_name, queue, tool
         db_path=db_path,
         lmstat_path=lmstat_path,
         lmstat_bsub_command=lmstat_bsub_command,
-        doc_chunks=doc_chunks,
-        embedding_model=embedding_model,
-        embedding_api_base_url=embedding_api_base_url,
-        embedding_api_key=embedding_api_key,
         debug=debug,
         on_thread_created=on_thread_created,
     )
@@ -5407,9 +5643,7 @@ class AnalyzeReportThread(QThread):
 
     def __init__(self, report_type, target, output_file, api_base_url, api_key,
                  model_name, tool='lsf', db_path='', lmstat_path='lmstat',
-                 lmstat_bsub_command='', doc_chunks=None, embedding_model='',
-                 embedding_api_base_url='', embedding_api_key='', cluster='',
-                 debug=False):
+                 lmstat_bsub_command='', cluster='', debug=False):
         super().__init__()
         self.report_type = report_type
         self.target = target
@@ -5421,10 +5655,6 @@ class AnalyzeReportThread(QThread):
         self.db_path = db_path
         self.lmstat_path = lmstat_path
         self.lmstat_bsub_command = lmstat_bsub_command
-        self.doc_chunks = doc_chunks
-        self.embedding_model = embedding_model
-        self.embedding_api_base_url = embedding_api_base_url
-        self.embedding_api_key = embedding_api_key
         self.cluster = cluster
         self.debug = debug
         self._inner_thread = None
@@ -5451,10 +5681,6 @@ class AnalyzeReportThread(QThread):
             db_path=self.db_path,
             lmstat_path=self.lmstat_path,
             lmstat_bsub_command=self.lmstat_bsub_command,
-            doc_chunks=self.doc_chunks,
-            embedding_model=self.embedding_model,
-            embedding_api_base_url=self.embedding_api_base_url,
-            embedding_api_key=self.embedding_api_key,
             debug=self.debug,
             on_thread_created=self._set_inner_thread,
         )
@@ -5494,11 +5720,9 @@ class AnalyzeReportThread(QThread):
 
             html = wrap_html_report(content, heading=self._HEADING_DICT[self.report_type], meta_line=meta)
 
-            with open(self.output_file, 'w', encoding='utf-8') as f:
-                f.write(html)
-
-            # 0o644: report owner writes, other users read-only
-            os.chmod(self.output_file, 0o644)
+            # 0o644: report owner writes, other users read-only; O_NOFOLLOW
+            # refuses to write through a symlink planted at the target name
+            write_report_file(self.output_file, html)
 
             self.finished_signal.emit(self.output_file)
         except Exception as error:

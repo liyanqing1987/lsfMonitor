@@ -4,7 +4,7 @@
 |------|------|
 | **Product Name** | memPrediction |
 | **Product Version** | V1.1 |
-| **Release Date** | 2026.02 |
+| **Release Date** | 2025.03 |
 | **Contact** | @李艳青 (liyanqing1987@163.com)、@张静文 |
 
 ---
@@ -74,6 +74,8 @@
   - [4.6 memory 分析 Web 应用](#46-memory-分析-web-应用)
     - [4.6.1 用户内存使用](#461-用户内存使用)
     - [4.6.2 任务内存分布](#462-任务内存分布)
+    - [4.6.3 Web 后端 API 与索引模板](#463-web-后端-api-与索引模板)
+    - [4.6.4 独立数据工具](#464-独立数据工具)
 - [附录](#附录)
   - [附1. 变更历史](#附1-变更历史)
 
@@ -125,7 +127,7 @@ memPrediction 基于 Python 开发，其开发和测试的 Python 版本为 **Py
 
 ### 2.3 集群管理工具
 
-memPrediction 依赖 **LSF** 集群管理系统，暂不支持其它集群管理系统。
+memPrediction 依赖集群管理系统，代码通过 `lsid` 自动识别 **LSF**、**volclava**、**openlava** 三类调度系统，并据此获取集群名、master 和 `LSF_UNIT_FOR_LIMITS` 内存单位。其它调度系统的命令格式未做适配。
 
 ### 2.4 硬件要求
 
@@ -151,10 +153,10 @@ memPrediction 依赖 **LSF** 集群管理系统，暂不支持其它集群管理
 
 ```bash
 [root@ic-admin2 memPrediction]# ls -p
-bin/  common/  config/  db/  install.py  lib/  tools/  web_app/
+bin/  common/  config/  db/  docs/  install.py  lib/  tools/  web_app/
 ```
 
-确认 Python 版本正确（Python 3.12.12）：
+确认 Python 版本正确（Python 3.12.12；低于该版本时 `install.py` 不带 `-f` 会直接退出，带 `-f` 仅告警并继续）：
 
 ```bash
 [root@ic-admin2 memPrediction]# python3 --version
@@ -176,61 +178,56 @@ options:
 参数说明：
 
 - **安装路径**：固定为执行命令时的当前目录（CWD）；如需安装到其他位置，请先 `cd` 到目标目录。
-- **clean (-c)**：指定该参数时，清理所有安装时生成的脚本和路径，将路径恢复到没有安装的情况。
+- **clean (-c)**：清理安装时生成的脚本和配置文件（`bin/sample`、`bin/report`、`bin/train`、`bin/predict`、`tools/update`、`web_app/setup`、`web_app/backend/dataCollector`、`tools/.env`、`tools/predict_web.service`、`tools/stopservice.sh`、`tools/predict_gconf.py`、`tools/esub.mem_predict`、`tools/train.sh`、`tools/web_startup.sh`、`config/config.py`）以及 `db/model_db/latest`。**不会删除** `db/job_db`、`db/report_db`、`db/model_db` 等数据目录及其中已采集的数据和已训练的模型。clean 后仍会继续执行安装流程。
 - **force (-f)**：在同一个路径下重复进行安装时，可以指定 `-f` 参数，将重新生成 config.py 等配置文件。默认为 False。
 
 在安装目录下，使用命令 `python3 install.py` 安装 memPrediction（公共软件安装一般需要使用 root 账号，当然仅本人使用私人账号安装亦可）：
 
 ```bash
 [root@ic-admin2 memPrediction]# python3 install.py
-Generate new
-<MEM_PREDICTION_INSTALL_PATH>/tools/predict_gconf.py ...
-Generate new
-<MEM_PREDICTION_INSTALL_PATH>/tools/esub.mem_predict ...
->>> Check python version.
-    Required python version : (3, 12)
-    Current  python version : (3, 12)
 
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/bin/sample".
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/bin/report".
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/bin/train".
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/bin/predict".
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/tools/update".
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/web_app/setup".
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/web_app/backend/dataCollector".
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/tools/.env".
->>> Generate config file
-"<MEM_PREDICTION_INSTALL_PATH>/config/config.py"
-.
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/tools/predict_web.service".
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/tools/stopservice.sh".
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/tools/train.sh".
->>> Generate script
-"<MEM_PREDICTION_INSTALL_PATH>/tools/web_startup.sh".
+>>> Check python version.
+    Required python version : 3.12.12
+    Current  python version : 3.12.12
+
+>>> Generate config file "<MEM_PREDICTION_INSTALL_PATH>/tools/predict_gconf.py".
+
+>>> Generate config file "<MEM_PREDICTION_INSTALL_PATH>/tools/esub.mem_predict".
+
+>>> Generate shell tools
+    Generate script "<MEM_PREDICTION_INSTALL_PATH>/bin/sample".
+    Generate script "<MEM_PREDICTION_INSTALL_PATH>/bin/report".
+    Generate script "<MEM_PREDICTION_INSTALL_PATH>/bin/train".
+    Generate script "<MEM_PREDICTION_INSTALL_PATH>/bin/predict".
+    Generate script "<MEM_PREDICTION_INSTALL_PATH>/tools/update".
+    Generate script "<MEM_PREDICTION_INSTALL_PATH>/web_app/setup".
+    Generate script "<MEM_PREDICTION_INSTALL_PATH>/web_app/backend/dataCollector".
+
+>>> Generate script "<MEM_PREDICTION_INSTALL_PATH>/tools/.env".
+
+>>> Generate config file "<MEM_PREDICTION_INSTALL_PATH>/config/config.py".
+
+>>> Generate script "<MEM_PREDICTION_INSTALL_PATH>/tools/predict_web.service".
+
+>>> Generate script "<MEM_PREDICTION_INSTALL_PATH>/tools/stopservice.sh".
+
+>>> Generate script "<MEM_PREDICTION_INSTALL_PATH>/tools/train.sh".
+
+>>> Generate script "<MEM_PREDICTION_INSTALL_PATH>/tools/web_startup.sh".
 
 Done, Please enjoy it.
 ```
 
-> **注意**：如果采样用户跟安装用户不一致，记得将 db 路径权限开放为 777，否则会导致写入错误的问题。
->
-> ```bash
-> [root@ic-admin2 memPrediction]# chmod 777 db -R
-> ```
+安装副作用：
+
+- 首次安装会创建 `db/job_db`、`db/report_db`、`db/model_db`，并将 `config/config.py` 及这三个 db 目录权限设置为 777，便于其他采样用户写入。**正常情况下无需再手工 chmod**；如果采样用户仍报写入错误，再检查这几个目录的权限。
+- 使用 `-f/--force` 时会重新生成 `tools/predict_gconf.py`、`tools/esub.mem_predict`、`config/config.py` 等文件。注意：**只有 `config/config.py` 和布尔占位符替换会检查 `-f`**；`bin/sample`、`bin/report`、`bin/train`、`bin/predict`、`tools/update`、`web_app/setup`、`web_app/backend/dataCollector`、`tools/.env`、`tools/predict_web.service`、`tools/stopservice.sh`、`tools/train.sh`、`tools/web_startup.sh` 等生成物**每次执行 `python3 install.py` 都会被无条件覆盖**。若曾手工修改这些文件，重装前请先备份。重新生成会更换随机端口，已部署的 esub 需要同步更新。
+
+> **注意**：如果安装目录本身不可写，或安装后有人手工改过 `config/config.py` / db 目录权限，才需要按实际情况修复权限，例如 `chmod 777 db -R`。
 
 ### 3.2 工具配置
 
-安装目录下主要的配置文件为 `config/config.py`，用于配置工具的一些基本设置。其中除了用于预测的模型路径，都已经在安装的时候写入了默认配置，可以根据需要进行修改。
+安装目录下主要的配置文件为 `config/config.py`，用于配置工具的一些基本设置。安装时所有键都会写入默认值（包括 `predict_model`，默认指向 `db/model_db/latest`），可以根据需要进行修改。
 
 ```python
 # job infomation database save directory, format: csv/sqlite.
@@ -261,12 +258,13 @@ max_training_lines = 10000000
 配置项说明：
 
 - **db_path**：数据库路径，用于存放收集到的 LSF job 的信息，也是进行 job 数据分析和 memory 模型训练的默认数据库路径。如果不使用 memPrediction 的采样工具，而是使用 lsfMonitor 的采样工具采集到的信息，这里需要修改为 lsfMonitor 采集 job 信息后存放 job 信息的路径。
-- **job_format**：采集到的 job 信息的格式，默认为 `'csv'`。如果使用 memPrediction 提供的 job 采集的工具进行采集，这一项不需要修改；**如果想要使用 lsfMonitor 的采样工具采集到的信息，这里需要修改为 `'json'`**。
+- **job_format**：采集到的 job 信息的格式，可选 `'csv'`、`'json'`、`'sqlite'`，默认为 `'csv'`。使用 memPrediction 自带的 `sample -c` 采集时保持 `'csv'` 即可；使用 lsfMonitor 采集的数据时，**当前 lsfMonitor 只输出 sqlite，必须设置为 `'sqlite'`**（`'json'` 分支仅为旧数据格式保留）。
 - **report_template**：数据分析报告模板（markdown 格式），可以使用该模板生成一份默认的数据分析报告，也可以使用提供的变量生成自己想要的数据分析报告。
 - **report_path**：存放数据分析报告的路径。
 - **training_config_yaml**：训练模型的配置文件，已经内置了一份默认的模型训练配置信息，也可以自行进行微调。
 - **model_db_path**：存放训练好的模型文件的路径。
-- **predict_model**：用于 memory 预测的模型存放位置，调用预测脚本的时候会使用到。需要先训练一个模型，再把该模型的路径写到配置文件中，作为预测脚本的默认模型。默认情况下会使用 model_db_path 下的 latest model。
+- **predict_model**：**仅供常驻预测 Web 服务 `tools/predict_web.py` 使用**，指向用于 memory 预测的模型目录（其下需有 `config/config`）。安装时默认写为 `model_db_path/latest`；首次执行 `tools/update` 发布成功后，会被改写为具体模型目录（如 `db/model_db/2024_06_14_11_13`），不再是 `latest`。
+  - 注意：命令行 `bin/predict -c` 不指定时**不读取** `predict_model`，而是固定使用 `model_db_path/latest/config/config`。两者语义不同，修改 `predict_model` 不会影响命令行预测的默认模型。
 - **max_training_lines**：训练的最大数据量（条数），可以修改，推荐至少在 2,000,000 条以上，默认为 10000000。请保证训练机器的 memory 充足，保证训练过程可以完成，具体可参考第二章 2.4 硬件要求。如果这里不填或者置为 0 的话，默认为训练全部数据，**为了防止训练过程中 OOM 的情况，强烈建议不要置为 0**。
 
 ### 3.3 快速上手指南
@@ -313,29 +311,26 @@ LSF_ENVDIR=/ic/software/tools/lsf/conf
 59 22,23 * * * /ic/software/tools/memPrediction/bin/sample -c
 ```
 
-> **注**：memPrediction 兼容 lsfMonitor 中的 bsample 工具进行的 LSF job 信息采样，如果已经使用了 `bsample -j` 进行 job 信息的采样，那么可以直接在配置文件 config.py 中修改如下两个值，从而直接使用 lsfMonitor 采样的信息，就不需要使用 memPrediction 自带的采样工具了。
+> **注**：memPrediction 兼容 lsfMonitor 中的 bsample 工具进行的 LSF job 信息采样。lsfMonitor 当前只写 sqlite（不再写 JSON），因此如果已经使用了 lsfMonitor/bsample 进行 job 信息采样，只需在 `config.py` 中修改如下两个值，即可直接使用 lsfMonitor 采样的信息，无需再使用 memPrediction 自带的采样工具：
 >
-> - **db_path**：修改为 bsample 采样的 job 信息的路径
-> - **job_format**：默认为 csv，如果要使用 bsample 工具采样的信息，这里可能需要修改为 `'json'` / `'sqlite'`
->   - 如果 lsfMonitor 采样到的数据是 json 格式，那么需要将可以将 job_format 修改为 `'json'`：
->
-> ```python
-> # job infomation database save directory, format: csv/sqlite.
-> db_path = "/ic/software/cad_data/it/lsfMonitor/db/IC_CLUSTER/job"
->
-> # Specify job database format
-> job_format = 'json'
-> ```
->
->   - 如果 lsfMonitor 采样到的数据保存到的 sqlite 数据库中，那么需要将 job_format 修改为 `'sqlite'`：
+> - **db_path**：修改为 lsfMonitor 采样输出的 job 数据目录（其中是按天的 `<YYYYMMDD>.db` 文件）
+> - **job_format**：修改为 `'sqlite'`
 >
 > ```python
 > # job infomation database save directory, format: csv/sqlite.
-> db_path = "/ic/software/cad_data/it/lsfMonitor/db/IC_CLUSTER/job"
+> db_path = "<lsfMonitor 数据根目录>/db/lsf/<CLUSTER>/job"
 >
 > # Specify job database format
 > job_format = 'sqlite'
 > ```
+>
+> 其中 `<lsfMonitor 数据根目录>` 是该 lsfMonitor 实例的安装/数据路径，`<CLUSTER>` 是集群名（如 `IC_CLUSTER`），可用 `ls` 确认该目录下确实是形如 `20261117.db` 的日库文件。**不要照抄历史示例路径 `/ic/software/cad_data/it/lsfMonitor/db/IC_CLUSTER/job`**：该目录下现存的文件（如 `20250302`）是 v1.0.1 版本的 **JSON** 产物，既没有 `.db` 后缀也不是 sqlite，配 `job_format = 'sqlite'` 会读不到任何数据。
+>
+> `config.job_format` 代码层面仍支持 `'csv'` / `'json'` / `'sqlite'`（`'json'` 仅为旧格式保留），但 lsfMonitor 对接请统一使用 `'sqlite'`。
+>
+> **若计划部署 memory 分析 Web 应用**（见 3.3.5），数据源必须是 lsfMonitor 的 sqlite 日库（`config.job_format = 'sqlite'`）；`sample -c` 产出的 CSV **不能**被 `setup --collect` / `dataCollector` 归档。此时请跳过 3.3.1 的 `sample -c`，改用 `bsample -j` 采样。report/train 读取 sqlite 时会取文件中的 `job` 表，lsfMonitor 的日库文件名必须为 `<YYYYMMDD>.db`。
+>
+> **注意 `sample -c` 的落点**：`sample` 总是写 `config.db_path`，按上述方式对接 lsfMonitor 后，该目录就是 lsfMonitor 的日库目录。此时若再执行 `sample -c`，CSV 会与 `<YYYYMMDD>.db` 日库混放在同一目录（report/train 会按文件名静默跳过它，不会出错，但该目录也不再只含日库）。因此对接 lsfMonitor 后不要再执行 `sample -c` / `sample -d`；确需保留 CSV/按月库时，请临时把 `db_path` 改到独立目录再采样。
 
 #### 3.3.2 定时分析部署 (optional)
 
@@ -343,7 +338,9 @@ LSF_ENVDIR=/ic/software/tools/lsf/conf
 
 如果需要定时进行 memory 和 cpu 方面的分析报告，可以将 report 也配置为定时任务，以便生成定期的 job 资源使用分析报告。report 工具更详细的用法请参考第四章第二小节 report：数据分析工具，其中提供了报告模板配置方法和模板的基本样式，这里仅记录快速上手配置方法。
 
-该定时任务的 crontab 不需要额外配置环境变量，仅配置定时任务即可：`0 0 * * 1 ${INSTALL_PATH}/bin/report -m`，需要将其中的 `${INSTALL_PATH}` 更改为安装路径。
+report 本身不依赖 LSF 命令即可运行，因此 crontab 只需配置定时任务，需要将其中的 `${INSTALL_PATH}` 更改为安装路径。**`-m` 与 `-c` 互斥，一次调用只做一种分析**：`report.py` 中 `main()` 是 `if args.memory: ... elif args.cpu: ...`，同时给出 `-m -c` 时**只执行 memory 分析，cpu 分析被静默忽略**。需要两类产物时必须分两行调度（见下方范例）。但若要得到完整的“预测量对比”产物，crontab 仍需能识别 LSF/volclava/openlava 环境（见下方注意）。
+
+> **注意**：report 虽不依赖 LSF 命令即可运行，但它会尝试通过 `badmin showconf mbd all` / `lsf.conf` / `lsid` 探测 `LSF_UNIT_FOR_LIMITS`。在完全没有调度环境的机器上，单位会回退为 **MB**（`common_lsf.py`；仅识别为 openlava 时才是 KB），此时 `job_description` 中的 `memPrediction(...MB/GB...)` 可能匹配不到，导致 `pre_mem` 全为 0，report 中与“预测量对比”相关的图表/表格可能为空。若需要完整的预测对比产物，请在能识别 LSF/volclava/openlava 的环境或设置好对应 LSF 环境变量的 crontab 中执行。
 
 以下是一个 crontab 的范例，每周一进行一次分析：
 
@@ -469,7 +466,7 @@ memPrediction 提供 Web 应用的部署工具 **setup**，可以在 memPredicti
 
 memPrediction 的 Web 应用使用的数据库是 **Elastic Search** 数据库，因此在启动 Web 应用之前，需要先启动 Elastic Search 数据库。
 
-memPrediction 可以通过 `setup --db` 方式启动 Elastic Search 数据库，需要注意的是，**当前机器可以访问互联网，是直接启动 Elastic Search 数据库的前提**。
+memPrediction 可以通过 `setup --db` 方式启动 Elastic Search 数据库。该方式会从 `https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-8.17.0-linux-x86_64.tar.gz` 下载 ES **8.17.0** 安装包，**下载并解压到 `<MEM_PREDICTION_INSTALL_PATH>/web_app` 目录**（即 `web_app_path`，解压后目录为 `web_app/elasticsearch-8.17.0/`），因此**当前机器可以访问互联网，是直接启动 Elastic Search 数据库的前提**。端口从 9200 起自动寻找空闲端口。
 
 ```bash
 [zhangjingwen.silvia@n232-066:memPrediction]$ cd web_app/
@@ -488,7 +485,7 @@ memPrediction 可以通过 `setup --db` 方式启动 Elastic Search 数据库，
 curl -L -O https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-8.17.0-linux-x86_64.tar.gz
 ```
 
-安装包下载完毕后，需要将安装包 `elasticsearch-8.17.0-linux-x86_64.tar.gz` 传到离线机器上，执行以下命令：
+安装包下载完毕后，需要将安装包 `elasticsearch-8.17.0-linux-x86_64.tar.gz` 传到离线机器的 `<MEM_PREDICTION_INSTALL_PATH>/web_app` 下（或任意路径，但文件名必须严格为 `elasticsearch-8.17.0-linux-x86_64.tar.gz`，否则 `setup` 会报 Unsupported Elastic Search），执行以下命令：
 
 ```bash
 [zhangjingwen.silvia@n232-066:web_app]$ bash setup --db --es elasticsearch-8.17.0-linux-x86_64.tar.gz
@@ -542,16 +539,16 @@ Rsbuild v0.6.15
 
 如果当前机器没有 node 环境，需要先安装 node 环境。
 
-如果当前机器不能联网，那么需要先在联网机器上，使用和离线机器相同版本的 node 包，进入 memPrediction 的 web_app/frontend 目录，执行以下命令：
+如果当前机器不能联网，那么需要先在联网机器上，使用和离线机器**相同版本的 node**，进入 memPrediction 的 `web_app/frontend` 目录，执行以下命令生成依赖：
 
 ```bash
 npm install --legacy-peer-deps
 ```
 
-执行结束后，在安装包中会多一个名叫 `node_modules` 的文件夹，需要将这个 `node_modules` 文件夹复制到不离线机器上，然后执行如下命令：
+执行结束后，`web_app/frontend` 下会多一个 `node_modules` 目录。将这个 `node_modules` 目录复制到离线机器的任意路径（例如 `/path/to/node_modules`），然后执行：
 
 ```bash
-[zhangjingwen.silvia@n232-066:web_app]$ bash setup --frontend --node node_modules
+[zhangjingwen.silvia@n232-066:web_app]$ bash setup --frontend --node /path/to/node_modules
 [2025-03-27 20:35:06] *Info*: Starting the frontend Flask server ...
 > mem_web@1.0.0 build
 > rsbuild build
@@ -565,11 +562,18 @@ Rsbuild v0.6.15
   > Network: http://10.232.134.66:3000/
 ```
 
+> **正确用法说明**：`--node` 传入的是**目录**（应指向 `node_modules`），`setup` 会把它整体复制到 `web_app/<basename>`，即通常复制为 `<MEM_PREDICTION_INSTALL_PATH>/web_app/node_modules`；随后 npm 在 `web_app/frontend` 下构建，Node 会向上级目录查找到 `web_app/node_modules`。因此：
+>
+> - 传入路径的 basename 必须是 `node_modules`，否则复制后的目录名不对，构建仍会找不到依赖；
+> - 直接执行 `bash setup --frontend --node node_modules`（在 `web_app` 下）实际指向 `web_app/node_modules`，这是可用的；若已把依赖放在 `web_app/frontend/node_modules`，则应传 `--node frontend/node_modules`（最终仍复制到 `web_app/node_modules`）。
+
 ##### 3.3.5.4 数据库导入
 
 经过以上步骤，现在 Web 页面已经全部导入了，但是因为数据库中还没有数据，所以还不能看到信息。
 
-memPrediction 的 Web 应用自带一个数据归档工具，只需要将数据归档工具部署为一个定时任务，就可以将 memPrediction 已经采集到的 job 数据，或者 lsfMonitor 采样到的 job 数据自动归档到数据库中。
+memPrediction 的 Web 应用自带一个数据归档工具，只需要将数据归档工具部署为一个定时任务，就可以把 `config.db_path` 下的 job 数据自动归档到 Elastic Search 中。
+
+> **重要**：`setup --collect` 目前只支持 lsfMonitor 的 **sqlite** 数据（按天 `<YYYYMMDD>.db`，且含 `job_info`/`requested_resources` 列的 `job` 表），并要求 `config.job_format = 'sqlite'`。memPrediction 自带的 CSV 产物以及 JSON 数据**不能**直接作为 `web_app/backend/dataCollector --job` 的输入（`dataCollector.py` 会按 lsfMonitor 的列名删除字段，对 CSV/JSON 会失败）。如需归档 memPrediction 自身 CSV 数据，需先转换为 lsfMonitor sqlite 格式。
 
 该定时任务的 crontab 不需要额外配置环境变量，仅配置定时任务即可：`59 22,23 * * * ${INSTALL_PATH}/web_app/setup --collect`，需要将其中的 `${INSTALL_PATH}` 更改为安装路径。
 
@@ -635,27 +639,21 @@ memPrediction 包含四个不同的工具，如下：
 
 memPrediction 提供采样工具 **sample**，sample 工具可以将 LSF 的 job 信息按天采集为一个 csv 文件。sample 位于 memPrediction 安装目录下的 `bin/sample`，安装后可以直接引用。如果使用环境中配置了 modules，则可以通过 `module load` 的方式引用 sample。
 
-> **注**：memPrediction 兼容 lsfMonitor 中的 bsample 工具进行的 LSF job 信息采样，如果已经使用了 `bsample -j` 进行 job 信息的采样，那么可以直接在配置文件 config.py 中修改如下两个值，从而直接使用 lsfMonitor 采样的信息，就不需要使用 memPrediction 自带的采样工具了。
+> **注**：memPrediction 兼容 lsfMonitor 中的 bsample 工具进行的 LSF job 信息采样。lsfMonitor 当前只写 sqlite（不再写 JSON），如果已经使用了 `bsample -j` / lsfMonitor 进行 job 信息采样，只需在配置文件 `config.py` 中修改如下两个值，即可直接使用 lsfMonitor 采样的信息，无需使用 memPrediction 自带的采样工具：
 >
-> - **db_path**：修改为 bsample 采样的 job 信息的路径
-> - **job_format**：默认为 csv，如果要使用 bsample 工具采样的信息，这里可能需要修改为 `'json'` / `'sqlite'`
->   - 如果 lsfMonitor 采样到的数据是 json 格式，那么需要将可以将 job_format 修改为 `'json'`：
->
-> ```python
-> # job infomation database save directory, format: csv/sqlite.
-> db_path = "/ic/software/cad_data/it/lsfMonitor/db/IC_CLUSTER/job"
-> # Specify job database format
-> job_format = 'json'
-> ```
->
->   - 如果 lsfMonitor 采样到的数据保存到的 sqlite 数据库中，那么需要将 job_format 修改为 `'sqlite'`：
+> - **db_path**：修改为 lsfMonitor 采样输出的 job 数据目录（按天的 `<YYYYMMDD>.db` 文件）
+> - **job_format**：修改为 `'sqlite'`
 >
 > ```python
 > # job infomation database save directory, format: csv/sqlite.
-> db_path = "/ic/software/cad_data/it/lsfMonitor/db/IC_CLUSTER/job"
+> db_path = "<lsfMonitor 数据根目录>/db/lsf/<CLUSTER>/job"
 > # Specify job database format
 > job_format = 'sqlite'
 > ```
+>
+> 与 3.3.1 同理：`<CLUSTER>` 为该集群名（如 `IC_CLUSTER`），目录下应只有形如 `20261117.db` 的 sqlite 日库。**不要照抄历史示例路径 `/ic/software/cad_data/it/lsfMonitor/db/IC_CLUSTER/job`**，那里现存的是 v1.0.1 版本的 JSON 产物，配 `job_format = 'sqlite'` 读不到数据。
+>
+> `job_format` 代码层面支持 `'csv'` / `'json'` / `'sqlite'`（`'json'` 仅为旧数据格式保留），但 lsfMonitor 只输出 sqlite，请统一使用 `'sqlite'`。
 
 #### 4.1.1 帮助信息
 
@@ -665,7 +663,7 @@ sample 的帮助信息如下：
 [root@ic-admin2 memPrediction]# bin/sample -h
 usage: sample.py [-h] [-c] [-d]
 
-optional arguments:
+options:
   -h, --help   show this help message and exit
   -c, --csv    Sample done job info and save as csv file
   -d, --db     Sample done job info and save as sqlite
@@ -673,8 +671,9 @@ optional arguments:
 
 参数说明：
 
-- **csv (-c)**：以 csv 格式去保存收集到的 LSF 的信息，**推荐用这种方法去收集**。
-- **db (-d)**：以 sqlite 数据库去保存收集到的 LSF 的信息。
+- **csv (-c)**：以 csv 格式保存收集到的 LSF 信息（`job_info_<YYYYMMDD>.csv`），**推荐用这种方法去收集**。
+- **db (-d)**：以 sqlite 格式保存收集到的 LSF 信息。文件名为 `<YYYY_MM>.db`（按月一个库，例如 `2024_06.db`），每天的数据写入以日期命名的表（表名 `<YYYYMMDD>`，例如 `20240614`）。**注意：当前 report/train/Web dataCollector 只消费 lsfMonitor 的 `<YYYYMMDD>.db` + `job` 表，不读取 `sample -d` 的产物，因此 `-d` 的输出仅作留存/自行查询用**；要参与分析与训练，请使用 `sample -c` 或 lsfMonitor 的 sqlite 数据。特别地，`job_format='sqlite'` 时 `bin/train` 会把数据目录中的**每个文件名**按 `%Y%m%d` 解析：不符合该命名或不是合法 sqlite 的文件（如 `2024_06.db`、`.gitignore`）会被**逐条静默跳过**（`merge_data()` 内的 `except Exception: pass`），不会中止训练，但这些文件里的数据不会被读入；`bin/report` 则先用 `name.isdigit() and len(name) == 8` 预过滤，行为一致。因此把 `sample -d` 的产物与 lsfMonitor 日库放在同一目录**不会报错，但也不会被使用**——为避免误以为数据已参与分析，建议分开存放。
+- **不指定 `-c` 或 `-d`**：进程会直接静默退出（无任何输出/动作）。
 
 #### 4.1.2 采样范例
 
@@ -731,9 +730,11 @@ LSF_ENVDIR=/ic/software/tools/lsf/conf
 
 在 config/config.py 配置的 `db_path` 下面，可以找到该次采样得到的数据，该路径默认在安装路径下的 `db/job_db` 文件夹下。
 
-采样得到的数据将保存为 `$YYYYmmdd.csv` 文件，例如今天是 2024 年 6 月 14 日，那么采集到的数据将保存在 `job_info_20240614.csv` 文件中。如果是今天的首次采样，将创建一个新的文件去保存信息；如果该文件已经存在，那么新采样的数据在去重后，将被追加到该文件中。
+`sample -c` 得到的数据保存为 `job_info_<YYYYMMDD>.csv` 文件，例如今天是 2024 年 6 月 14 日，采集到的数据将保存在 `job_info_20240614.csv` 中。如果是今天的首次采样，将创建新文件；如果文件已存在，新采样的数据在去重后追加到该文件中。
 
-采样数据采样的是，今天到采样时间点为止最终状态为 **"DONE"、"EXIT"** 的 job。采集的信息为该 job 的下列表格中的信息：
+`sample -d` 得到的数据按月写入 `<YYYY_MM>.db`（例如 `2024_06.db`），每天的数据写入以日期命名的表 `<YYYYMMDD>`（例如 `20240614`）。该产物当前不被 report/train/Web 读取，仅作留存。
+
+采样采集的是今天到采样时间点为止最终状态为 **"DONE"、"EXIT"** 的 job。采集字段（即 `sample.py` 中的 `head_list` 顺序，共 18 项）如下：
 
 | Sampling item | Description |
 |---|---|
@@ -743,17 +744,18 @@ LSF_ENVDIR=/ic/software/tools/lsf/conf
 | **user** | job 的 user |
 | **status** | job 在结束时候的状态，采集的 job 中为"DONE"或者"EXIT" |
 | **project** | job 在提交时候指定的 `-P`，为该 job 指定的项目 |
+| **queue** | job 提交到的队列（`-q`） |
 | **cwd** | job 在提交时候的路径，例如在家目录下提交，目录为 ~ 的路径 |
 | **command** | job 具体的 command，例如 `sleep 10`，`innovus -stylus` 等 |
+| **rusage_mem** | 在提交 job 的时候指定 `-R "[rusage=$rusage_mem]"` 的值，为用户为该 job 预留的 memory |
+| **max_mem** | job 在运行过程中使用的最大内存，代码统一换算为 **MB**，也是模型预测的目标值 |
+| **avg_mem** | job 在运行过程中使用的平均内存，统一为 **MB** |
 | **finished_time** | job 结束的时间，因为只采集 DONE、EXIT 的 job，一定会存在一个正常完成或者异常退出的时间 |
-| **processors_requested** | job 在提交时候指定的 `-n`，为用户给 job 指定的 slots 数量，如果不指定的话，这里是 1 |
+| **job_description** | job 在提交时候指定的 `-Jd`，也就是对该 job 的描述 |
 | **interactive_mode** | job 在提交时是否使用了 interactive 模式，如果使用了 interactive 模式的话为 True，如果不是的话为 False |
 | **cpu_time** | job 一共使用了多少 cpu time，单位为 s |
 | **span_hosts** | job 在提交时候 `-R` 指定的 `"[span_hosts=$span_hosts]"` 数量 |
-| **job_description** | job 在提交时候指定的 `-Jd`，也就是对该 job 的描述 |
-| **max_mem** | job 在运行过程中使用的最大内存，单位与 LSF 中对 memory 单位的设置相同，也是模型预测的目标值 |
-| **avg_mem** | job 在运行过程中使用的平均内存，单位与 max memory 相同 |
-| **rusage_mem** | 在提交 job 的时候指定 `-R "[rusage=$rusage_mem]"` 的值，为用户为该 job 预留的 memory |
+| **processors_requested** | job 在提交时候指定的 `-n`，为用户给 job 指定的 slots 数量，如果不指定的话，这里是 1 |
 
 ### 4.2 report: 数据分析工具
 
@@ -768,8 +770,9 @@ report 位于 memPrediction 安装目录下的 `bin/report`，安装后可以直
 ```bash
 [root@ic-admin2 memPrediction]# bin/report -h
 usage: report.py [-h] [-st START_DATE] [-et END_DATE] [-db DB] [-m] [-c]
+                 [-min_rt MIN_RUNTIME]
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
 
 rusage rpt csv:
@@ -780,15 +783,22 @@ rusage rpt csv:
   -db DB                directory path including all job data
   -m, --memory          memory analysis
   -c, --cpu             cpu analysis
+  -min_rt MIN_RUNTIME, --min_runtime MIN_RUNTIME
+                        only include jobs with runtime greater than this value (minutes), default 0
 ```
 
 数据分析来自于数据库中采集的 job 信息。可以选定想要分析的时间段，将最早的一天定义为 start date，将最晚的一天定义为 end date，可以在命令行按照如下方式指定：
 
 - **start_time (-st)**：数据的开始日期，不指定的话默认为即时起的三十天之前，需要用 `YYYY-mm-dd` 的方式去指定。
-- **end_date (-et)**：训练数据的结束日期，不指定的话默认为当天，需要用 `YYYY-mm-dd` 的方式去指定结束日期。
+- **end_date (-et)**：分析数据的结束日期，不指定的话默认为当天，需要用 `YYYY-mm-dd` 的方式去指定结束日期。
 - **db**：存放采集到的 job 信息的路径，如果不定义的话，默认为在 config 中定义的 db_path。
 - **memory (-m)**：对该时间段内的 job memory 预留情况进行分析。
-- **cpu (-c)**：对该时间段内的 job cpu 预留情况进行分析。
+- **cpu (-c)**：对该时间段内的 job cpu 预留情况进行分析。**`-m` 与 `-c` 互斥**：同时给出时只执行 memory 分析（代码为 `if args.memory: ... elif args.cpu: ...`），cpu 分析被静默跳过；两者都不给时只打印 "Please specific analysis cpu or memory!"，不产出任何文件。
+- **min_runtime (-min_rt)**：只统计运行时长大于该值（单位：**分钟**）的 job，默认为 0（不过滤）。**仅对 `-m` 内存分析生效，`-c` CPU 分析不使用该值**。内存分析按 job 的 `finished_time - started_time` 过滤；跨年的负数时长会按 +365 天修正。
+
+> **数据过滤口径**：report 读入数据时会统一只保留 `status == DONE` 的 job（EXIT 的内存峰值可能不完整）；cpu 分析还会额外剔除 `processors_requested == 1`（单核）以及运行时长为 0 的 job。
+>
+> **预测量对比的口径**：`error.table` 与"预测对比"系列图表的 `human` 分组是 `pre_mem == 0` 的 job（即未经过 esub 预测、按人工预留评估）。当统计区间内**所有** job 都带预测值（`pre_mem != 0`，例如 esub 已设为集群默认），或 `-min_rt` 过滤后没有剩余数据时，这两组样本为空，此时对应指标按 **0** 计入 `error.table`（不会中断报告生成），`predict_memory.table` 的 human 列会留空。这是正常降级，不是数据错误。
 
 #### 4.2.2 memory 分析
 
@@ -813,6 +823,19 @@ pictures_memory  rusage_mem_analysis_from_2024-05-15_to_2024-06-14.md  tables_me
 
 该报告使用工具默认的 memory 分析报告模板，分析报告模板可以在 config 中的 `report_template` 指定。
 
+模板中可以直接引用下列变量（生成报告时会被替换为对应的图片/表格路径或日期）：
+
+| 类别 | 变量 |
+|---|---|
+| 日期 | `$START_DATE`、`$END_DATE` |
+| 图片 | `$OVERALL_HISTOGRAM`、`$OVERALL_SCATTER`、`$DIFFERENCE_SUM_HISTOGRAM`、`$DIFFERENCE_VALUE_HISTOGRAM`、`$DIFFERENCE_RATE_HISTOGRAM`、`$NON_RUSAGE_MEMORY_HISTOGRAM`、`$MEM_EFFICIENT_INVERSE`、`$TOLERANCE_RUSAGE_USER_PIE`、`$MEM_RUNTIME_PIE`、`$MEM_RUNTIME_UNDER_PIE`、`$UNDER_RUASGE_HISTOGRAM` |
+| 图片（预测对比，需存在 `pre_mem` 数据） | `$ML_PRE_SCATTER`、`$PRE_DIFFERENCE_SUM_HISTOGRAM`、`$PRE_DIFFERENCE_VALUE_HISTOGRAM`、`$PRE_DIFFERENCE_RATE_HISTOGRAM` |
+| 表格 | `$TOTAL_OVER_RUSAGE_MEMORY_TABLE`、`$TOTAL_UNDER_RUSAGE_MEMORY_TABLE`、`$TOLERANCE_PIE_CHART_TABLE`、`$MEM_RUNTIME_TABLE`、`$MEM_RUNTIME_UNDER_TABLE`、`$UNDER_RUSAGE_TABLE`、`$ERROR_TABLE` |
+
+> 注意：`$RUASGE_USER_MIX`、`$RUASGE_USER_TABLE`、`$RUSAGE_USER_PIE`、`$ABSOLUTELY_PIE_CHART_TABLE` 在代码中有赋值方法，但默认 `analysis()` 流程未调用，模板引用后不会被替换，请勿使用。
+>
+> 另：预测对比（predict）的表格/图表在代码中注册的键名是 `PREDICT_MEMORY_TABLE` / `PREDICT_MEMORY_CHART`（**没有 `$` 前缀**），默认模板未使用，自定义模板如需引用需按该字面量书写。
+
 ##### 4.2.2.2 memory 分析图表
 
 - **overall histogram**：整体 job 的 memory 预留情况条形图，展示了在各个区间内 job 真实的 max memory 分布情况和用户预留的 rusage memory 分布情况。
@@ -827,17 +850,23 @@ pictures_memory  rusage_mem_analysis_from_2024-05-15_to_2024-06-14.md  tables_me
 
 - **non rusage memory analysis**：在各个区间内，job 没有预留 memory 的数量。
 
-- **tolerance pie chart**：首先定义用户预留 memory 的容许范围。
-  - **容许范围外多预留 memory**：使用 `rusage memory - max memory * (1 + boundary)` 计算该 job 多预留 memory。
-  - **容许倍数按 job 真实 max memory 分档**（与 4.3.4 的报告 bins 一一对应），`boundary_list = [4, 3, 2, 1, 1, 0.5, 0.5, 0.3, 0.3, 0.3, 0.3]`，即：
-    - ≤1GB：容许 rusage_mem 指定为 max mem*5
-    - 1-2GB：容许 rusage_mem 指定为 max mem*4
-    - 2-4GB：容许 rusage_mem 指定为 max mem*3
-    - 4-16GB：容许 rusage_mem 指定为 max mem*2
-    - 16-64GB：容许 rusage_mem 指定为 max mem*1.5
-    - 64GB+：容许 rusage_mem 指定为 max mem*1.3
-
-  选择多预留情况最多的 10 位用户，展示多预留 memory 总量的占比。
+- **tolerance pie chart**：首先定义每个 job 的“多预留”与容许范围。
+  - **多预留量**：`over_diff_mem = max(0, rusage_mem - max_mem)`（`report.py` 列名即 `over_diff_mem`，即多预留部分；欠预留记为 0）。
+  - **判定条件**：当 `over_diff_mem > (1 + tolerance) × max_mem` 时，才认为该 job 超出容忍范围，并计入**完整的 `over_diff_mem`**（不是只计超出容忍线的那部分）；否则计 0。
+  - **容忍倍数按 job 真实 max_mem 的 2 的幂分档**（`tolerance_list = [4, 3, 2, 1, 1, 0.5, 0.5, 0.3, 0.3, 0.3, 0.3]`，实际容许倍数为 `1 + tolerance`）。分档判定是**左右都闭合**的区间 `2^n <= max_mem <= 2^(n+1)`，因此恰好等于 2 的幂的 max_mem 归入较低（较宽松）那一档，例如 2GB 走第一档 ×5 而非第二档 ×4：
+    - max_mem 在 **[1, 2]GB**：容许 ≤ max_mem × 5
+    - **[2, 4]GB**（2GB 已被上一档接管，实际生效为 (2, 4]）：容许 ≤ max_mem × 4
+    - [4, 8]GB：容许 ≤ max_mem × 3
+    - [8, 16]GB：容许 ≤ max_mem × 2
+    - [16, 32]GB：容许 ≤ max_mem × 2
+    - [32, 64]GB：容许 ≤ max_mem × 1.5
+    - [64, 128]GB：容许 ≤ max_mem × 1.5
+    - [128, 256]GB：容许 ≤ max_mem × 1.3
+    - [256, 512]GB：容许 ≤ max_mem × 1.3
+    - [512, 1024]GB：容许 ≤ max_mem × 1.3
+    - [1024, 2048]GB：容许 ≤ max_mem × 1.3
+    - **max_mem < 1GB 或 > 2048GB：不做判定（计 0）**
+  - 选择容忍范围外多预留情况最多的 **10** 位用户绘制饼图（其余归入 others），对应表格则列出前 **30** 位用户。
 
 #### 4.2.3 cpu 分析
 
@@ -849,11 +878,11 @@ pictures_memory  rusage_mem_analysis_from_2024-05-15_to_2024-06-14.md  tables_me
 [2024-06-14 11:09:59] *Info*: Data process done.
 ```
 
-生成的数据如下（包含 memory 数据）：
+单独执行 `report -c` 只生成 cpu 产物；memory 产物（`pictures_memory`、`tables_memory` 及 markdown 报告）来自 `report -m`，不会由 `-c` 产生。生成的数据如下：
 
 ```bash
 [root@ic-admin2 memPrediction]# ls db/report_db/
-pictures_cpu  pictures_memory  rusage_mem_analysis_from_2024-05-15_to_2024-06-14.md  tables_cpu  tables_memory
+pictures_cpu  tables_cpu
 ```
 
 **cpu 分析无法提供典型的分析项内容，因此不会生成报告，但是会生成一些统计图表备查**，会生成在 db/report_db 下的 `pictures_cpu` 和 `tables_cpu` 目录中。
@@ -864,7 +893,8 @@ pictures_cpu  pictures_memory  rusage_mem_analysis_from_2024-05-15_to_2024-06-14
   - **requested processors**：预留的 cpu，用户在提交 job 的时候 `-n` 指定的参数。
   - **used processors**：实际使用的 cpu，用户 job 正常结束后，`cpu time / run time = used processors`。
   - **cpu utilization**：cpu 利用率，`used processors / requested processors = cpu utilization`。
-  - **多预留的 cpu**：`requested processors - used processors` 的计算结果作为多预留的 cpu。
+  - **多预留的 cpu**：`0.7 × requested processors − used processors`，小于 0 时按 0 计（即认为保留 30% 的余量后仍多预留的部分才计为浪费）。
+  - **统计范围**：cpu 分析会剔除 `processors_requested == 1` 的单核 job（以及运行时长为 0 的 job），因此单核 job 不参与上述统计。
 
   选择多预留情况最多的十位用户，展示多预留 cpu 数量的占比。
 
@@ -878,7 +908,7 @@ train 位于 memPrediction 安装目录下的 `bin/train`，安装后可以直�
 [root@ic-admin2 memPrediction]# bin/train -h
 usage: train.py [-h] [-st START_DATE] [-et END_DATE] [-db DATA_PATH] [--training_cfg TRAINING_CFG]
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
 
 training model:
@@ -892,7 +922,7 @@ training model:
                         config for training model parameter, format: yaml
 ```
 
-训练数据来自于数据库中采集的 job 信息。由于采集数据是按天分割的，所以需要指定取数据库中的哪天到哪天的数据作训练数据。将最早的一天定义为 start date，将最晚的一天定义为 end date，可以在命令行按照如下方式指定：
+训练数据来自于数据库中采集的 job 信息。注意：训练只使用最终状态为 **DONE** 的作业，状态为 **EXIT** 的作业（异常退出，内存峰值不完整）会被自动过滤，因此训练样本量可能小于同期的采样总量。由于采集数据是按天分割的，所以需要指定取数据库中的哪天到哪天的数据作训练数据。将最早的一天定义为 start date，将最晚的一天定义为 end date，可以在命令行按照如下方式指定：
 
 - **start_time (-st)**：数据的开始日期，不指定的话默认为即时起的六十天之前，需要用 `YYYY-mm-dd` 的方式去指定。
 - **end_date (-et)**：训练数据的结束日期，不指定的话默认为当天，需要用 `YYYY-mm-dd` 的方式去指定结束日期。
@@ -938,7 +968,7 @@ training model:
 
 #### 4.3.3 模型训练结果
 
-模型训练结束后会打印该模型训练用时，该模型的 MSE 等。
+模型训练结束后会打印该模型训练用时，以及评估指标 RMSE（日志中标签写作 `Training mse is ...`，实际值为均方根误差）等。训练日志默认写到 `/tmp/memPrediction.<user>.train.log`（可用环境变量 `MEM_PREDICTION_TRAIN_LOG` 覆盖），同时会创建 `/tmp/memPrediction` 临时目录；日志权限会被置为 600。
 
 ```bash
 [2024-06-14 11:16:54] *Info*: Training mse is 2.692679581837349 ...
@@ -990,15 +1020,16 @@ config
 
 ##### 4.3.3.3 model
 
-model 文件夹中存放了 memory 预测模型的二进制文件，以及该模型使用的子模型的二进制文件。在使用这个模型进行预测的时候，会将这些模型文件 load 到脚本中。
+model 文件夹中存放了 memory 预测模型（xgboost/pickle，二进制）、词向量子模型和用户字典。在使用这个模型进行预测的时候，会将这些模型文件 load 到脚本中。
 
 ```bash
 [root@ic-admin2 memPrediction]# ls db/model_db/2024_06_14_11_13/model/
-command_glove.corpus  command_word2vec.model  cwd_glove.model
-job_name_glove.corpus  job_name_word2vec.model  xgb_reg.model
-command_glove.model   cwd_glove.corpus         cwd_word2vec.model
-job_name_glove.model  user_df.dic
+command_glove.model.txt   command_word2vec.model  cwd_glove.model.txt
+job_name_glove.model.txt  job_name_word2vec.model  xgb_reg.model
+cwd_word2vec.model        user_df.dic
 ```
+
+> GloVe 以 word2vec **文本格式**保存，文件名是 `<列名>_glove.model.txt`（代码中 `model_path` 再加 `.txt`）；代码会构造 `<列名>_glove.corpus` 路径，但从不会真正写出该文件。
 
 ##### 4.3.3.4 rpt
 
@@ -1011,7 +1042,7 @@ rpt
 
 该文件中存放了模型评估的结果，主要包括：
 
-- **RMSE**（均方误差）
+- **RMSE**（均方根误差，Root Mean Square Error；**不是**均方误差，MSE 才是均方误差）
 - **memory 分段的平均误差和平均误差率**
 
 一个 rpt 的示例如下，一般会使用该文件作为模型评价的标准，选择结果较好的模型用于预测：
@@ -1035,7 +1066,7 @@ The RMSE is 2.692679581837349
 +---------------+---------------+---------------+---------------------+
 ```
 
-在这个结果中，**RMSE 指的是均方误差，这个值越小，代表模型越好**；
+在这个结果中，**RMSE 是均方根误差（Root Mean Square Error），这个值越小，代表模型越好**；代码内部先计算 MSE（均方误差 mean squared error），再对其开平方得到 RMSE。
 
 下面的表格中，第一列代表的是 job max memory 的区间；第二列代表测试集有多少数据落在这个区间；第三列代表平均误差，也就是该区间的 job max memory 的（模型预测值 - 真实值）的平均值；第四列指的是平均误差率，也就是该区间的（预测值 - 真实值）/ 真实值 * 100% 的平均数。
 
@@ -1045,11 +1076,11 @@ The RMSE is 2.692679581837349
 
 #### 4.3.4 调整模型训练参数
 
-memPrediction 中，config 下存放了一个默认的 `training_config.yaml`，用于定义模型训练的参数。其中使用的参数已经经过 fine-tuning，在大多数情况下能够得到较好结果。
+memPrediction 中，config 下存放了一个默认的 `training.config.yaml`，用于定义模型训练的参数。其中使用的参数已经经过 fine-tuning，在大多数情况下能够得到较好结果。**默认配置不做向量聚类**（所有 `cluster` 行均被注释掉），需要聚类效果时应手工取消对应注释。
 
 但是如果有需要的话，也可以修改其中的一些参数，从而得到更符合当前情况的结果。
 
-`training_config.yaml` 主要定义了如下参数：
+`training.config.yaml` 主要定义了如下参数：
 
 **报告参数**
 
@@ -1057,7 +1088,7 @@ memPrediction 中，config 下存放了一个默认的 `training_config.yaml`，
 # 这里定义了模型生成的报告（rpt）中，对 job 的 memory 预测情况进行评估
 # 时候的 memory（GB）划分区间，可以通过增加或者删除的方式自由定义你想看
 # 到的报告 memory 区间样式。
-# 这里代表会分别统计 (inf, 1], (1, 2], (2, 4], ..., (256, 512], (512, +inf)
+# 这里代表会分别统计 (-inf, 1], (1, 2], (2, 4], ..., (256, 512], (512, +inf)
 # memory 区间内的 job 预测情况，生成报告
 report:
     bins:
@@ -1078,7 +1109,7 @@ report:
 修改范例：
 
 ```yaml
-# 这里代表会分别统计 (inf, 16], (16, 32], (32, 64], (100, 200], (200, +inf)
+# 这里代表会分别统计 (-inf, 16], (16, 32], (32, 64], (64, 100], (100, 200], (200, +inf)
 # memory 区间内的 job 预测情况，生成报告
 report:
     bins:
@@ -1116,34 +1147,34 @@ cross_validation:
 **子模型参数**
 
 ```yaml
-# 定义了子模型的参数，此处支持 NPL 模型
+# 定义了子模型的参数，此处支持 NLP 模型
 # 默认对 job 的 cwd/command/job_name 信息都应用 Word2Vector 模型和
-# GloVe 模型进行向量化处理，并对向量进行聚类处理
+# GloVe 模型进行向量化处理；聚类默认关闭（cluster 行均被注释）
 base_model:
     cwd:  # 模型处理的变量：job 信息中的 cwd
         word2vec:  # 使用的模型，支持 word2vec 和 glove，可以分开使用，也可以一起使用
             emb_size: 128  # word2vec 生成的向量维数，向量维数越多，生成越慢
-            cluster: 32   # 将生成的向量进行聚类的聚类中心数量，如果不定义的话就不进行聚类
+#           cluster: 32   # 注释状态：默认不聚类；取消注释后设置聚类中心数量
         glove:
             emb_size: 128
-            cluster: 32
+#           cluster: 32
     command:  # 模型处理的变量：job 信息中的 command
         word2vec:
             emb_size: 128
-            cluster: 32
+#           cluster: 32
         glove:
             emb_size: 128
-            cluster: 32
+#           cluster: 32
     job_name:  # 模型处理的变量：job 信息中的 job_name
         word2vec:
             emb_size: 128
-            cluster: 32
+#           cluster: 32
         glove:
             emb_size: 128
-            cluster: 32
+#           cluster: 32
 ```
 
-修改范例：
+修改范例（**需手工取消注释启用聚类**；默认配置不聚类）：
 
 ```yaml
 # 对向量进行聚类处理，并将聚类中心设置为 4
@@ -1164,6 +1195,18 @@ base_model:
             emb_size: 128
             cluster: 4
 ```
+
+**额外编码字段参数**
+
+默认模型对 `user`、`project`、`queue`、`day_of_weekday` 做类别编码，并使用 `cwd`/`command`/`job_name` 的文本特征。如果数据里有其他类别型字段需要参与训练，可以在 `training.config.yaml` 顶层增加：
+
+```yaml
+# 需要额外做 LabelEncoder 编码并作为模型因子的列名，默认不存在（不启用）
+extra_encode_column_list:
+    - interactive_mode
+```
+
+`bin/train` 与 `bin/predict` 都会读取该配置：训练时把列加入编码列表和因子列表。**预测时输入数据必须提供同名列**：缺失会在 `encode()` 中抛 `KeyError`，整次预测被捕获后降级为 1GB 对应单位的兜底值（而不是跳过该因子）。未配置时等价于空列表，不影响现有模型。
 
 **采样策略参数**
 
@@ -1223,6 +1266,16 @@ model:
         tweedie_variance_power: 1.2
 ```
 
+> **注意 `fitting_parameter` 的三种情形**（`train.py` 的 `training_mem_model()`）：
+>
+> | `model` 段写法 | 实际行为 |
+> |---|---|
+> | 有 `fitting_parameter`，但**不含** `early_stopping_rounds`（即默认配置，只写 `eval_metric`） | 调用 `self.model.fit(X_train, y_train)`，`fitting_parameter` 整个丢弃不生效。默认配置走这条路径，训练正常 |
+> | 有 `fitting_parameter` 且**含** `early_stopping_rounds` | 把**整个** `fitting_parameter` 字典（含 `eval_metric`、`early_stopping_rounds`）作为 `fit()` 的关键字参数传入 |
+> | **完全删除** `fitting_parameter` | `fit()` **根本不会被调用**，脚本仍会 `pickle.dump` 一个未训练的模型，随后在评估阶段抛 `NotFittedError` 并以退出码 1 结束（`tools/update` 的完整性门禁会跳过这些残缺目录，不会发布） |
+>
+> **已知限制**：本版本配套的 xgboost 3.0.5 中 `XGBRegressor.fit()` 已不再接受 `eval_metric` / `early_stopping_rounds` 关键字，第二种写法会直接报 `TypeError: XGBModel.fit() got an unexpected keyword argument 'eval_metric'` 并退出。因此**当前不要在 `fitting_parameter` 中配置 `early_stopping_rounds`**，保持默认配置（仅 `eval_metric`）即可正常训练。
+
 修改范例：
 
 ```yaml
@@ -1245,14 +1298,26 @@ model:
 
 ##### 4.3.5.1 config 配置
 
-如果希望在后续的 memory 预测中，都使用同一个模型进行预测，可以在 `config.py` 中配置该模型为 `predict_model`，predict_model 默认指向一个 latest 路径，每次 training 的时候这个 latest 路径也会被重新指向最新的模型。
+如果希望常驻预测 Web 服务（`tools/predict_web.py`）使用同一个模型，可以在 `config.py` 中配置该模型为 `predict_model`。安装时默认写为 `db/model_db/latest`；**首次 `tools/update` 发布成功后会被改写为具体模型目录**（例如 `db/model_db/2024_06_14_11_13`），之后不再保留 `latest` 字面量。命令行 `bin/predict -c` 不使用该配置（默认固定读 `model_db_path/latest/config/config`）。
+
+注意：`bin/train` 只负责训练并产出模型目录，**不会自动切换 latest**。训练完成后需要执行 `tools/update`（或在 `tools/train.sh` 流程中自动执行）才会发布模型。`tools/update` 的发布规则如下：
+
+- **完整性门禁**：只考虑目录名符合 `%Y_%m_%d_%H_%M` 的模型，且必须同时存在非空的 `rpt/rpt` 与可解析的 `config/config`；训练中断、缺少文件或 config 为空的模型不会被发布。
+- **RMSE 门禁**：读取新模型 `rpt/rpt` 中的 `The RMSE is ...`，与 `config.predict_model` 当前指向模型的 RMSE 比较；新模型劣化超过 30%（`new_rmse > old_rmse × 1.3`）时拒绝发布。baseline 路径不存在视为首次发布；baseline 报告缺失或 `latest` 不是符号链接时 **fail closed**（直接报错退出，不会盲目发布）。旧 RMSE 接近 0（< 1e-6）时视为不可比，跳过该门禁。
+- **绝对路径要求**：`config.predict_model` 必须是绝对的字面路径（不能是相对路径或含 `$` 变量），否则 fail closed。
+- **原子发布与回滚**：通过门禁后先原子替换 `db/model_db/latest` 符号链接，再改写 `config.py` 中的 `predict_model`；如果 config 写入失败，会把 `latest` 回滚到原目标，避免“命令行读 latest、Web 读 config”两者不一致。被拒绝的模型不会生效。
+- **并发控制**：通过 `db/model_db/.update.lock` 串行化，最多等待 60 秒（环境变量 `MEM_PREDICTION_UPDATE_LOCK_TIMEOUT` 可调整），超时报错退出。
 
 ```python
 # prediction model config yaml
+# 安装默认值（首次 tools/update 成功后会被改写为下面的具体目录）
 predict_model = "/ic/software/tools/memPrediction/db/model_db/latest"
+
+# tools/update 发布后的实际形态（示例）
+# predict_model = "/ic/software/tools/memPrediction/db/model_db/2024_06_14_11_13"
 ```
 
-正常情况下你都不需要修改这个设置，当然你也可以把它修改为你想使用的 model 模型路径。
+正常情况下你都不需要修改这个设置；`tools/update` 会自动维护。也可以手工把它修改为你指定的模型目录（必须是绝对路径）。
 
 ##### 4.3.5.2 predict 命令行配置
 
@@ -1267,10 +1332,11 @@ predict 位于 memPrediction 安装目录下的 `bin/predict`，安装后可以�
 ```bash
 [root@ic-admin2 memPrediction]# bin/predict -h
 usage: predict.py [-h] [--job_yaml JOB_YAML] [-c CONFIG] [--job_name JOB_NAME]
-                  [--cwd CWD] [--command COMMAND] [--project PROJECT] [--queue QUEUE]
-                  [--started_time STARTED_TIME] [--rusage_mem RUSAGE_MEM] [--user USER] [-d]
+                  [--cwd CWD] [--command COMMAND] [--project PROJECT]
+                  [--queue QUEUE] [--started_time STARTED_TIME]
+                  [--rusage_mem RUSAGE_MEM] [--user USER] [--extra] [-d]
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
 
 predict job memory:
@@ -1287,14 +1353,30 @@ predict job memory:
   --rusage_mem RUSAGE_MEM
                         job reserve memory
   --user USER           job submission user
+  --extra               Using Other factors.
   -d, --debug           debug mode
 ```
 
 参数说明：
 
-- **config (-c)**：预测 memory 使用的模型。
-  - 不指定的话，使用在 config 中配置的 predict_model 这里的模型。
+- **config (-c)**：预测 memory 使用的模型配置文件。
+  - 不指定的话，默认读取 **`model_db_path/latest/config/config`**（注意：**不是** `config.predict_model`；`config.predict_model` 只被常驻 Web 预测服务使用）。
   - 可以通过指定模型的 config 文件指定模型，例如使用 `2023_12_29_17_01` 这个模型，可以指定为 `-c 2023_12_29_17_01/config/config`。
+- **job_yaml**：job 信息 yaml 路径，默认 `<当前工作目录>/job.yaml`。
+- **rusage_mem**：job 预留内存，默认 `0`。
+- **user**：提交用户，默认 `0`。
+- **extra**：使用额外因子（`Using Other factors.`）。指定后会跳过“命令行字段齐全”的快速路径，直接读取 `--job_yaml`，并对训练时 `extra_encode_column_list` 中配置的额外字段参与预测。
+- **输出单位**：预测结果默认以 `LSF_UNIT_FOR_LIMITS` 探测到的单位输出（KB/MB/GB/TB）；检测不到 LSF 环境时按 MB 处理。
+- **失败降级**：各条失败路径的兜底值不同，请按实际场景理解：
+
+  | 失败场景 | 输出值 | 说明 |
+  |---|---|---|
+  | 预测过程内部异常（如缺少 `extra_encode_column_list` 中的列） | 按单位换算的 **1GB**（MB 环境为 1024） | `PredictModel.predict()` 内 `except` 后取 `predict_memory = 1` 再换算 |
+  | 模型 config 文件不存在 | **1**（不换算，MB 环境即 1MB） | `get_job_predict_memory()` 直接 `return 1`，**这是命令行唯一的"过小值"出口** |
+  | `--job_yaml` 指向的文件不存在 | 按单位换算的 **1GB**（MB 环境为 1024） | 读取抛异常后由 `main()` 兜底换算 |
+  | 其它未捕获异常 | 按单位换算的 **1GB**（MB 环境为 1024） | `main()` 的 `try/except` 兜底 |
+
+  即：**除"模型 config 不存在"返回 1 之外，命令行其余失败路径都返回 1GB 对应单位值**。若用 `bin/predict` 替代 esub 做内存预留，务必先确认 `-c` 指定的 config 文件存在，否则会拿到 1MB。esub 走的是 HTTP 预测服务而非本命令行，其降级值由 `predict_web` 决定：常驻 Web 预测服务最外层异常时返回 **1024**（MB），esub 拿到的最小降级值即 1024MB。
 
 预测工具提供两种读取 job 信息的方法，分别是**命令行指定**和 **yaml 文件指定**。
 
@@ -1319,6 +1401,7 @@ started_time: $STARTED_TIME
 | **job_name** | job 在提交的时候通过 `-J` 指定的 job name |
 | **user** | job 的 user |
 | **project** | job 在提交时候指定的 `-P`，为该 job 指定的项目 |
+| **queue** | job 提交到的队列（`-q`） |
 | **cwd** | job 在提交时候的路径，例如在家目录下提交，目录为 ~ 的路径 |
 | **command** | job 具体的 command，例如 `sleep 10`，`innovus -stylus` 等 |
 | **rusage_mem** | 在提交 job 的时候指定 `-R "[rusage=$rusage_mem]"` 的值，为用户为该 job 预留的 memory |
@@ -1331,9 +1414,13 @@ started_time: $STARTED_TIME
 | **--job_name** | job 在提交的时候通过 `-J` 指定的 job name |
 | **--user** | job 的 user |
 | **--project** | job 在提交时候指定的 `-P`，为该 job 指定的项目 |
+| **--queue** | job 提交到的队列 |
 | **--cwd** | job 在提交时候的路径 |
 | **--command** | job 具体的 command |
 | **--rusage_mem** | 用户为该 job 预留的 memory |
+| **--extra** | 使用额外因子（改用 job_yaml 读取，并启用 extra 字段） |
+
+> **注意**：命令行模式只有在 `job_name`、`user`、`queue`、`project`、`cwd`、`command`、`started_time` **全部非空**且未指定 `--extra` 时才生效；`--user` 默认值为 `0`（假值），因此命令行模式必须显式传入 `--user`，否则会自动回退为读取 `--job_yaml`。
 
 #### 4.4.2 预测 memory
 
@@ -1407,11 +1494,14 @@ JOB_PREDICT_MEMORY=$(echo "$JOB_PREDICT_MEMORY_CONTENT" | tail -n1)
 
 ```bash
 [root@ic-admin2 memPrediction]# cd tools/
-[root@ic-admin2 tools]# ls
-esub.mem_predict  predict_gconf.py  predict_web.py
+[root@ic-admin2 tools]# ls -a
+.  ..  .env  esub.mem_predict  esub.mem_predict.template
+predict_gconf.py  predict_gconf.py.template  predict_web.py
 predict_web.service  stopservice.sh  train.sh  update  update.py
 web_startup.sh
 ```
+
+其中 `.env` 是 systemd 服务使用的环境文件，`*.template` 是安装时用于生成 `predict_gconf.py` / `esub.mem_predict` 的模板（模板中的 `$IP`、`$PORT` 会被安装时的实际值替换）。
 
 可以看到，tools 文件夹下包含了几个主要的文件：
 
@@ -1434,7 +1524,7 @@ bind='0.0.0.0:$PORT'  # 在这里修改端口号
 
 需要一台 linux 机器用于起 web 服务。记住该机器的 ip 地址，调用 API 的时候需要使用该 ip。
 
-- 将 `predict_web.service` 文件放入该系统中的 `/usr/lib/systemd/system/` 目录下
+- 将 `predict_web.service` 文件放入该系统中的 `/lib/systemd/system/` 目录下（`web_startup.sh` 实际执行的是 `cp -rf ... /lib/systemd/system/`；若使用该脚本则无需手工拷贝）
 - 启动服务
 
 ```bash
@@ -1469,6 +1559,10 @@ exit_code=$?
 JOB_PREDICT_MEMORY=$(echo "$JOB_PREDICT_MEMORY_CONTENT" | tail -n1)
 ```
 
+> **服务端失败降级**：`predict_web` 内部预测异常时返回 **1024**（通常按该环境的 LSF 内存单位理解，即 MB 环境下约 1GB），避免提交阶段拿不到值。
+>
+> **esub 请求超时**：`esub.mem_predict` 使用 `curl -m 3`（3 秒超时）；超时或返回非纯数字时直接跳过本次内存预留，不阻断作业提交。注意请求参数名沿用 `strated_time`（拼写如此，非 `started_time`），HTTP 服务端两种拼写都兼容。
+
 ### 4.6 memory 分析 Web 应用
 
 如果已经部署了 memPrediction 的 Web 应用，就可以通过浏览器，使用部署好的前端界面的 URL 链接，直接访问到 memPrediction 的 Web 应用界面。如果还没有部署，需要参考第三章 3.3.5 Web 应用部署，进行部署，再使用。
@@ -1490,10 +1584,10 @@ Web 提供两个 memory 分析界面，一个是**用户内存使用分析界面
 - **平均任务时长**：`Σ任务时长 / 任务数量`
 - **平均最大内存**：`Σ最大内存 / 任务数量`
 - **平均预留内存**：`Σ预留内存 / 任务数量`
-- **95 分位最大内存**：`Σ(开始日期到结束日期 每天95分位最大内存) / (结束日期 - 开始日期)`
+- **95 分位最大内存**：`elasticsearch avg(95_quantile_mem)`，即对查询区间内**有数据的天**的每日 95 分位值取平均（分母不是日历天数，缺数据的天不参与）。Web 侧（`dataCollector.py`）的日 95 分位用的是 **`quantile(0.95)`**；注意 `bin/report` 生成的 markdown 报告中同名列 `95_quantile_mem` 实际用的是 **`quantile(0.98)`**，两处口径不同，跨产物对比时不要直接相减
 - **CPU 超用量**：`Σmax(0, CPU利用率 - 1)`（CPU利用率 = 实际使用核数/申请核数；该指标按 job 累计超出的比率，大于 0 表示实际用量超过申请）
 
-点击表格右上方的"收起"后，可以看到表格下方的饼状图。饼状图展示的是内存超用量最大的前五个用户，和其他所有用户所占内存超用量总量的占比。
+饼状图与表格位于同一层级（都渲染在用户内存使用页中），默认展开，不需要点击表格的“收起”才能看到。饼图展示内存超用量最大的前五个用户，以及其他所有用户所占内存超用量总量的占比。饼图卡片右上角自身带“收起/展开”按钮，仅用于折叠饼图本身，点击“展开”即可恢复。
 
 #### 4.6.2 任务内存分布
 
@@ -1502,6 +1596,63 @@ Web 提供两个 memory 分析界面，一个是**用户内存使用分析界面
 开始时间和结束时间可以重新选择，也可以在用户栏输入用户名，查找对应用户的 job。任务 ID 栏填写 job id，也可以查询对应 job 的详细信息。
 
 对于表格中展示的 job，在表格的下方有对应的柱状图，展示这些 job 使用的最大内存的在各个区间的分布。
+
+#### 4.6.3 Web 后端 API 与索引模板
+
+Web 后端 `web_app/backend/memory_web.py` 提供三个 Flask 接口，均为 **POST + JSON body**，返回 JSON 数组，并已开启 CORS：
+
+| 接口 | 请求 JSON 字段 | 说明 |
+|---|---|---|
+| `POST /job` | `start_date`、`end_date`、`user` | 返回该用户时间段内的 job 明细（最多 1000 条，`job_*` 索引） |
+| `POST /job_id` | `start_date`、`end_date`、`user`、`job_id` | 按 job id 精确查询；查询异常时回退为 `/job` 的用户查询 |
+| `POST /summary` | `start_date`、`end_date` | 按用户聚合的汇总数据（`summary_*` 索引），供用户内存使用表/饼图使用 |
+
+- 日期格式为 `YYYY-MM-DD`。
+- `setup --backend` 会从 **12345** 端口开始自动寻找空闲端口，并把 `http://<本机IP>:<port>` 回写到 `web_app/frontend/src/conf.tsx` 的 `apiUrl` 中；前端构建时使用该地址。“本机 IP”由 `gethostbyname(gethostname())` 得到，可能不是集群内可达地址，部署后请确认 `conf.tsx` 中的地址能被客户端访问。
+- 手动调用示例：
+
+```bash
+curl -s -X POST http://<IP>:<PORT>/summary \
+  -H 'Content-Type: application/json' \
+  -d '{"start_date":"2026-08-01","end_date":"2026-11-01"}'
+```
+
+Elastic Search 索引模板由 `web_app/conf/job.json`（`job_*`）和 `web_app/conf/summary.json`（`summary_*`）定义，`web_app/conf/create_es_template.sh` 负责将模板 PUT 到 ES。脚本从环境变量 `ESURL` / `ES_USER` / `ES_PASS` / `ES_CERT` 读取连接信息（不修改脚本文件本身）；`setup --db` 在重设密码后带上这些变量调用它，也可以手工导出变量后执行。注意：`create_es_template.sh` 中的 `curl` 没有加 `-f`，HTTP 4xx/5xx 不会让脚本返回非零；`setup --db` 只检查该脚本进程的退出码，因此**模板创建失败（如认证错误）也可能打印成功**。执行后请用 `curl .../_index_template/job` 确认模板确实存在。
+
+`config/web_app.yaml` 中 ES 相关配置键如下（`{...}` 占位符会在 `setup --db` 时被替换）：
+
+| 键 | 说明 |
+|---|---|
+| `ESURL` | ES 地址，如 `https://127.0.0.1:<port>` |
+| `ES_USER` / `ES_PASS` | ES 用户名/密码（默认 `elastic` 及重置后的密码） |
+| `ES_CERT` | CA 证书路径（`elasticsearch-8.17.0/config/certs/http_ca.crt`） |
+| `ES_AUTH` | 是否启用认证。代码默认 `False`，随包 `web_app.yaml` 写的是 `True`；以实际配置文件为准 |
+| `TIMEOUT` | 请求超时（秒），默认 1 |
+| `MAX_RETRIES` | 请求重试次数，默认 5 |
+
+#### 4.6.4 独立数据工具
+
+`web_app/backend/` 下还有两个可独立运行的工具，不属于 Web 服务进程：
+
+- **`export_user.py`**：按用户导出 job 明细为 CSV。命令行参数为 `--user`、`--start_date`、`--end_date`（均为必填），输出文件名为 `<user>_from_<start_date>_to_<end_date>.csv`，数据最多 10000 条。
+
+  ```bash
+  export MEM_PREDICTION_INSTALL_PATH=<安装路径>
+  python3 web_app/backend/export_user.py --user $USER --start_date 2026-08-01 --end_date 2026-11-01
+  ```
+
+  `export_user.py` / `job_analysis.py` 在导入阶段直接读取 `MEM_PREDICTION_INSTALL_PATH`，未设置会立即报 `KeyError`；使用安装生成的 wrapper 时该变量已自动 export。
+
+- **`job_analysis.py`**：容量/机型需求分析脚本，基于 `job_*` 索引做 FFD 装箱（500G/2T/4T 机器数量）统计。默认 `main()` **只调用 `analyze_server_needs`，因此只生成 `server_needs_8_9.csv` 和 `result.xlsx`**；`cpu_sna.csv`、`concurrent_usage.csv` 来自已注释掉的 `cpu_slots_mem_ratio`，需要时请手工取消注释。**注意 `main()` 的时间范围是硬编码的（默认 `2025-06-01` ~ `2025-07-02`），使用前需按需修改。**
+
+- **`dataCollector.py`**：归档工具，可单独执行：
+
+  ```bash
+  web_app/backend/dataCollector -f /path/to/<YYYYMMDD>.db --job
+  web_app/backend/dataCollector -f /path/to/<YYYYMMDD>.db --summary
+  ```
+
+  仅支持 lsfMonitor 的 sqlite 日库（`config.job_format = 'sqlite'`）；`setup --collect` 会遍历 `config.db_path` 并对尚未导入的日期自动调用它。`config.db_path` 下应只放形如 `<YYYYMMDD>.db` 的文件，否则 `setup --collect` 在解析文件名日期时会报错中止。注意：`setup --collect` 不检查 dataCollector 子进程的返回码，即使部分文件归档失败也会打印 `Data Collector Done`，请以 `logger.error` 输出的 stderr 内容为准。
 
 ---
 
@@ -1515,4 +1666,4 @@ Web 提供两个 memory 分析界面，一个是**用户内存使用分析界面
 | 2024.08 | 1.0.1 | 支持从 lsfMonitor 的 job 采样目录中获取原始数据，取代 memPrediction 的采样行为。 | |
 | 2025.03 | 1.1 | 支持 lsfMonitor 新的数据采样格式：sqlite；增加用户 memory 使用分析和 job memory 使用分析 Web 应用。 | |
 
-> 备注：小的 hotfix 不计入变更历史，bugfix 会实时 checkin 到 github 上。
+> 备注：小的 hotfix 不计入变更历史，缺陷修复会及时提交到 GitHub。

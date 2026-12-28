@@ -177,8 +177,10 @@ class GloVeModel:
         vocab = model.wv.key_to_index
 
         emb_matrix = []
+
         for seq in tqdm(sentences):
             vecs = [model.wv[word] for word in seq if word in vocab]
+
             if len(vecs) > 0:
                 emb_matrix.append(np.mean(vecs, axis=0))
             else:

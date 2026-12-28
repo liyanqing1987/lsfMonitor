@@ -385,12 +385,6 @@ class MultiValueCompleter(QCompleter):
     def __init__(self, item_list):
         super().__init__(item_list)
 
-        # Segments before the last one, captured on the most recent splitPath
-        # call (i.e. what the user has already typed). Qt calls splitPath on
-        # every keystroke with the full input text, which is more reliable than
-        # textEdited — browsing the popup does not trigger splitPath, so the
-        # recorded prefix cannot be polluted
-        self._prefix_segments = []
         self.activated.connect(self._on_activated)
 
     def setWidget(self, widget):
@@ -399,13 +393,7 @@ class MultiValueCompleter(QCompleter):
     def splitPath(self, path):
         segments = path.split(' ')
 
-        # Match only the last segment and leave the earlier ones untouched,
-        # while recording them for _on_activated. Only update the record when
-        # the text actually contains a space — otherwise picking a single
-        # value from the popup would wipe the recorded prefix
-        if len(segments) > 1:
-            self._prefix_segments = segments[:-1]
-
+        # Match only the last segment and leave the earlier ones untouched
         return [segments[-1] if segments else path]
 
     def _on_activated(self, text):
@@ -416,9 +404,13 @@ class MultiValueCompleter(QCompleter):
 
         # Qt replaces the input text with the activated item right after
         # emitting activated, so defer the assignment to the next event-loop
-        # turn to make sure the final text is "<prefix segments> + <selected>"
-        base = ' '.join(self._prefix_segments)
-        full = (base + ' ' + text) if base else text
+        # turn to make sure the final text is "<prefix segments> + <selected>".
+        # The prefix is derived from the CURRENT widget text, never cached:
+        # after the user clears the box and retypes a single value a cache
+        # would still hold the earlier multi-value prefix and the activated
+        # item would be appended to it ("pd verdi").
+        current = widget.text().rsplit(' ', 1)[0] if ' ' in widget.text() else ''
+        full = (current + ' ' + text) if current else text
 
         def _restore():
             widget.blockSignals(True)
@@ -560,13 +552,6 @@ class QComboCheckBox(QComboBox):
         if self.qLineEdit.text() != selectedItemString:
             self.updateLineEdit()
 
-    def addCheckBoxItems(self, text_list):
-        """
-        Add multi QCheckBox format items.
-        """
-        for text in text_list:
-            self.addCheckBoxItem(text)
-
     def addCheckBoxItem(self, text, data=None, update_width=False):
         """
         Add QCheckBox format item into QListWidget(QComboCheckBox).
@@ -697,22 +682,6 @@ class QComboCheckBox(QComboBox):
 
         return selectedItemDic
 
-    def selectAllItems(self):
-        """
-        Select all items.
-        """
-        for (i, qBox) in enumerate(self.checkBoxList):
-            if qBox.isChecked() is False:
-                self.checkBoxList[i].setChecked(True)
-
-    def unselectAllItems(self):
-        """
-        Unselect all items.
-        """
-        for (i, qBox) in enumerate(self.checkBoxList):
-            if qBox.isChecked() is True:
-                self.checkBoxList[i].setChecked(False)
-
     def clear(self):
         """
         Clear all items.
@@ -731,33 +700,6 @@ class QComboCheckBox(QComboBox):
             self._ensureFilterItem()
 
         self.updateLineEdit()
-
-    def setEnableFilter(self, enabled: bool):
-        enabled = bool(enabled)
-
-        if enabled == self.enableFilter:
-            return
-
-        self.enableFilter = enabled
-
-        if self.enableFilter:
-            self._ensureFilterItem()
-            self._applyFilter(self._filterTextCache)
-        else:
-            if self._hasFilterItem and self.qListWidget.count() > 0:
-                firstItem = self.qListWidget.item(0)
-                w = self.qListWidget.itemWidget(firstItem)
-
-                if isinstance(w, QLineEdit):
-                    self.qListWidget.takeItem(0)
-
-            self._hasFilterItem = False
-            self._filterLineEdit = None
-            self._filterTextCache = ""
-
-            for row in range(self.qListWidget.count()):
-                item = self.qListWidget.item(row)
-                item.setHidden(False)
 
     def _ensureFilterItem(self):
         if self._hasFilterItem:
@@ -834,16 +776,6 @@ class QComboCheckBox(QComboBox):
         if getattr(self, "enableFilter", False) and getattr(self, "_filterLineEdit", None):
             QTimer.singleShot(0, self._filterLineEdit.setFocus)
 
-    def setItemsChecked(self, items, checked=True):
-        if isinstance(items, str):
-            items = [items]
-
-        for qBox in self.checkBoxList:
-            if qBox.text() in items:
-                qBox.setChecked(bool(checked))
-
-        self.updateLineEdit()
-
 
 _chart_style_applied = False
 
@@ -910,7 +842,46 @@ def apply_chart_style():
     _chart_style_applied = True
 
 
-def style_axes(axes, dark_mode=False, title=None, xlabel=None, ylabel=None):
+_CJK_FONT_NAME = None
+
+
+def resolve_cjk_font():
+    """Return a matplotlib-installed CJK font family, or None when absent.
+
+    Chart titles/labels are English; notes on the LOAD charts are Chinese
+    (how to read the metric / what counts as bad). matplotlib's default
+    DejaVu Sans has no CJK glyphs and renders squares, so pick whichever
+    known CJK family this machine actually installed.
+    """
+    global _CJK_FONT_NAME
+
+    if _CJK_FONT_NAME is not None:
+        return _CJK_FONT_NAME or None
+
+    try:
+        from matplotlib import font_manager
+    except Exception:
+        _CJK_FONT_NAME = ''
+        return None
+
+    try:
+        installed = {font.name for font in font_manager.fontManager.ttflist}
+    except Exception:
+        _CJK_FONT_NAME = ''
+        return None
+
+    for candidate in ('Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei',
+                      'WenQuanYi Zen Hei', 'Microsoft YaHei', 'PingFang SC',
+                      'Droid Sans Fallback', 'SimHei', 'AR PL UMing CN'):
+        if candidate in installed:
+            _CJK_FONT_NAME = candidate
+            return candidate
+
+    _CJK_FONT_NAME = ''
+    return None
+
+
+def style_axes(axes, dark_mode=False, title=None, xlabel=None, ylabel=None, note=None):
     """Apply the theme palette + de-clutter to one axes.
 
     Replaces the per-function dark/light boilerplate (facecolor, 4-spine
@@ -920,6 +891,8 @@ def style_axes(axes, dark_mode=False, title=None, xlabel=None, ylabel=None):
 
     dark_mode: if True, uses the dark palette (facecolor #19232D, light text).
     title/xlabel/ylabel: optional text; colored to match the palette.
+    note: optional grey hint placed in the lower-right corner (multi-line OK);
+        rendered with a CJK font when one is installed, else DejaVu (squares).
     """
     try:
         from gui import theme
@@ -957,6 +930,30 @@ def style_axes(axes, dark_mode=False, title=None, xlabel=None, ylabel=None):
 
     if ylabel is not None:
         axes.set_ylabel(ylabel, color=pal['label'])
+
+    if note is not None:
+        # Grey, lower-right, faint — a reading hint, not a caption. Anchored in
+        # axes coords so it stays put across pan/zoom and data rescales.
+        # in_layout=False keeps the hint out of tight_layout: a long single-line
+        # note would otherwise shrink the axes by up to 40% on a narrow LOAD
+        # chart and spill past the y-axis labels. zorder 3 puts it above the
+        # lines/grid (default 2) so a curve hugging the floor cannot cover it.
+        note_kwargs = {
+            'transform':     axes.transAxes,
+            'horizontalalignment': 'right',
+            'verticalalignment':   'bottom',
+            'fontsize':      7.5,
+            'alpha':         0.85,
+            'color':         (pal['label']),
+            'zorder':        3,
+            'in_layout': False,
+        }
+        cjk_font = resolve_cjk_font()
+
+        if cjk_font:
+            note_kwargs['fontfamily'] = cjk_font
+
+        axes.text(0.98, 0.02, note, **note_kwargs)
 
     try:
         axes.figure.tight_layout()
@@ -997,7 +994,7 @@ class NavigationToolbar2QT(NavigationToolbar2QT):
         if event_xdata > xdata_list[upper]:
             xdata = xdata_list[upper]
             index = upper
-        elif (event_xdata < xdata_list[lower]) or (len(xdata_list) <= 2):
+        elif event_xdata < xdata_list[lower]:
             xdata = xdata_list[lower]
             index = lower
         elif event_xdata in xdata_list:
@@ -1055,7 +1052,11 @@ class NavigationToolbar2QT(NavigationToolbar2QT):
                         label = line.get_label()
                         ydata_string = line.get_ydata()
                         ydata_list = list(ydata_string)
-                        ydata = ydata_list[index]
+                        # Lines in the same axes can have different x ranges
+                        # (e.g. per-queue utilization curves with their own
+                        # date lists); index comes from lines[0], so it may be
+                        # out of range for shorter lines
+                        ydata = ydata_list[index] if index < len(ydata_list) else 'N/A'
 
                         info_list.append('%s=%s' % (label, ydata))
 
@@ -1074,8 +1075,10 @@ class NavigationToolbar2QT(NavigationToolbar2QT):
 class ShowMessage(QThread):
     """Non-blocking loading prompt (spawns tools/message.py as a subprocess).
 
-    Shared by all panels. ONLY for "loading..." progress prompts. For warnings
-    / errors that need user confirmation, use QMessageBox instead.
+    Shared by all panels. Defaults to a "loading..." progress prompt (spinner +
+    busy bar); pass kind='result' with icon='ok'/'fail' for a completion
+    notice. For warnings / errors that need user confirmation, use QMessageBox
+    instead.
 
     Uses subprocess.Popen (tracked) + an overridden terminate() that kills the
     child and waits for the QThread to finish. This matters because call sites
@@ -1087,11 +1090,15 @@ class ShowMessage(QThread):
     has actually stopped before the caller rebinds or the local goes out of
     scope.
     """
-    def __init__(self, title, message, persistent=False):
+    def __init__(self, title, message, persistent=False, kind='loading', icon=''):
         super(ShowMessage, self).__init__()
         self.title = title
         self.message = message
         self.persistent = persistent
+        # 'loading' (spinner + busy bar) or 'result' (icon + text, no bar)
+        self.kind = kind
+        # Optional result glyph: 'ok' / 'fail' / 'info' (empty for loading)
+        self.icon = icon
         self._proc = None
         # Signaled once run() has assigned self._proc (or is about to exit)
         # terminate() waits on this so it never observes _proc=None mid-startup
@@ -1106,7 +1113,11 @@ class ShowMessage(QThread):
             str(os.environ.get('LSFMONITOR_INSTALL_PATH', '')) + '/tools/message.py',
             '--title', str(self.title),
             '--message', str(self.message),
+            '--kind', str(self.kind),
         ]
+
+        if self.icon:
+            command.extend(['--icon', str(self.icon)])
 
         if self.persistent:
             command.append('--no-autoclose')

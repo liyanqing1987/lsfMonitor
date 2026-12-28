@@ -1,0 +1,127 @@
+# PEND diagnosis rules (evidence-based).
+#
+# Position: a downstream consumer of "bjobs -p" reason text, NOT a
+# replacement — humans can read the raw text. These rules only add:
+#   1. structured findings (conclusion + evidence + suggested actions) for
+#      programmatic consumers (bmonitor_cli --envelope / MCP job_diagnose)
+#   2. deterministic counterfactual evaluation via
+#      common_counterfactual.py ("lower mem/slots -> can it start now?")
+# Unknown reason wordings are NOT guessed at: match_rules returns
+# "no known pattern matched" and the raw text stays in the output, so
+# consumers always keep the source of truth.
+#
+# The rules match LSF's documented pending-reason wordings and stay
+# environment-agnostic (no site-specific values). New LSF versions may add
+# wordings: extend `when` with the variant rather than editing summaries.
+# Facts render into {{placeholders}} when a rule matches.
+#
+# Facts are flat names built by "bmonitor_cli job <id> --diagnose pend":
+#   job_status / job_queue / job_user / job_slots / job_mem_request_mb /
+#   job_age_seconds / pending_reasons / queue_status / queue_max /
+#   queue_run / queue_pend / queue_njobs
+#
+# Matching order: high severity first, first hit wins. Expressions are
+# evaluated with common.safe_eval_expr (flat names, no attribute access).
+# The reason text in `pending_reasons` keeps LSF's original wording.
+# NOTE on license: a license shortage only causes PEND when the feature is
+# configured as an LSF resource (the reason text then says so under
+# "Resource limit ..."); otherwise a shortage stalls a RUNNING job at
+# checkout, which is the SLOW path. The generic resource rule below covers
+# license-as-resource too; there is no separate license rule.
+
+rules:
+  - id: PEND_QUEUE_CLOSED
+    title: "队列已关闭/未激活"
+    severity: high
+    when: "'Closed' in queue_status or 'Inact' in queue_status"
+    confidence: 0.99
+    summary: "队列 {{job_queue}} 处于 {{queue_status}} 状态，所有作业都不会被调度"
+    evidence: ["queue_status", "job_queue", "queue_pend"]
+    actions:
+      - cmd: "badmin bopen {{job_queue}}"
+        impact: "恢复该队列全部 PEND 作业的调度"
+        requires_admin: true
+        reversible: true
+
+  - id: PEND_DEPENDENCY
+    title: "依赖条件未满足"
+    severity: high
+    when: "'ependency' in pending_reasons or 'condition' in pending_reasons"
+    confidence: 0.9
+    summary: "作业在等待依赖条件（被依赖作业未完成或已失败）"
+    evidence: ["pending_reasons"]
+    actions: []
+
+  - id: PEND_QUEUE_JOBS_LIMIT
+    title: "队列作业数限额已满"
+    severity: medium
+    when: "'JOBS limit' in pending_reasons and 'queue' in lower(pending_reasons)"
+    confidence: 0.95
+    summary: "队列 {{job_queue}} 的作业数（JOBS）限额已满，当前队列 PEND={{queue_pend}}、NJOBS={{queue_njobs}}"
+    evidence: ["pending_reasons", "job_queue", "queue_pend", "queue_njobs"]
+    actions: []
+
+  - id: PEND_USER_JOBS_LIMIT
+    title: "用户作业数限额已满"
+    severity: medium
+    when: "'JOBS limit' in pending_reasons and 'user' in lower(pending_reasons)"
+    confidence: 0.95
+    summary: "用户 {{job_user}} 的作业数（JOBS）限额已满：{{pending_reasons}}"
+    evidence: ["pending_reasons", "job_user"]
+    actions: []
+
+  - id: PEND_QUEUE_RESOURCE_LIMIT
+    title: "队列资源限额已满"
+    severity: medium
+    when: "('Resource limit' in pending_reasons or '(slot) limit' in pending_reasons) and 'queue' in lower(pending_reasons)"
+    confidence: 0.95
+    summary: "队列 {{job_queue}} 的资源限额已满，当前队列 RUN={{queue_run}}、PEND={{queue_pend}}"
+    evidence: ["pending_reasons", "job_queue", "queue_run", "queue_pend"]
+    actions: []
+
+  - id: PEND_HOST_RESOURCE_LIMIT
+    title: "主机/主机组资源限额已满"
+    severity: medium
+    when: "('Resource limit' in pending_reasons or '(slot) limit' in pending_reasons) and 'host' in lower(pending_reasons)"
+    confidence: 0.9
+    summary: "候选主机/主机组的资源限额已满（部分主机被排除）"
+    evidence: ["pending_reasons", "job_slots", "job_mem_request_mb"]
+    counterfactual: "resources"
+    actions: []
+
+  - id: PEND_OTHER_RESOURCE_LIMIT
+    title: "其他资源限额已满（含配成 LSF resource 的 license）"
+    severity: medium
+    when: "'Resource limit' in pending_reasons"
+    confidence: 0.85
+    summary: "某项资源限额已满（slots 之外的资源，含配置为 LSF resource 的 license feature）：{{pending_reasons}}"
+    evidence: ["pending_reasons", "job_slots", "job_mem_request_mb"]
+    actions: []
+
+  - id: PEND_NO_SUITABLE_HOSTS
+    title: "没有满足条件的主机"
+    severity: medium
+    when: "'no suitable hosts' in lower(pending_reasons)"
+    confidence: 0.85
+    summary: "当前没有主机能同时满足该作业的主机选择/资源条件，可用资源见反事实试算"
+    evidence: ["pending_reasons", "job_slots", "job_mem_request_mb"]
+    counterfactual: "resources"
+    actions: []
+
+  - id: PEND_NEW_JOB_WAITING
+    title: "等待调度周期"
+    severity: low
+    when: "'waiting for scheduling' in lower(pending_reasons)"
+    confidence: 0.6
+    summary: "调度器尚未轮到该作业（提交于 {{job_age_seconds}} 秒前）"
+    evidence: ["job_age_seconds", "job_status"]
+    actions: []
+
+  - id: PEND_QUEUE_SLOT_FULL
+    title: "队列运行槽位已满（reason 文本未分类时的兜底信号）"
+    severity: low
+    when: "queue_run >= queue_max and queue_pend > 0"
+    confidence: 0.7
+    summary: "队列 {{job_queue}} 运行数 {{queue_run}} 已达上限 {{queue_max}}（reason 文本未给出时按队列计数推断）"
+    evidence: ["queue_run", "queue_max", "queue_pend", "job_queue"]
+    actions: []
