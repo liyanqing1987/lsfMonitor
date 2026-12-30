@@ -305,6 +305,15 @@ def write_review_raw(root, cluster, evidence_dict, raw):
         print(f'*Warning*: cannot persist AI review reply: {warning}', file=sys.stderr)
 
 
+def last_evidence_hash(root, cluster):
+    """Return the evidence hash of the last stored review, '' when unknown."""
+
+    path = os.path.join(storage.store_dir(root, cluster), 'ai_review_last.json')
+    payload = read_json(path)
+
+    return str(payload.get('evidence_hash') or '')
+
+
 def run_review(root, cluster, config=None, dry_run=False):
     """Run one AI review after tune; never raise into the build."""
 
@@ -322,12 +331,28 @@ def run_review(root, cluster, config=None, dry_run=False):
         if not evidence_dict.get('items'):
             return {'skipped': 'no review items'}
 
+        # The same evidence package yields the same review; re-asking the
+        # model costs up to 300s per refresh and, since its replies vary,
+        # would append rules on every run for an unchanged input. A dry run
+        # is a preview and must not silence the next real review.
+        if not dry_run and evidence_dict.get('evidence_hash') and \
+                evidence_dict.get('evidence_hash') == last_evidence_hash(root, cluster):
+            return {'skipped': 'evidence unchanged'}
+
         review_dict, raw = call_ai(evidence_dict, base_url, api_key, model_name)
-        write_review_raw(root, cluster, evidence_dict, raw)
         valid_list, rejected_list = validate_review(evidence_dict, review_dict)
         needs_count = sum(1 for decision in valid_list
                           if decision.get('decision') == 'needs_review')
         record = apply_review(root, cluster, {'decisions': valid_list}, dry_run=dry_run)
+        # A skipped apply (profile_auto unreadable) or a dry run did not take
+        # effect: keep the audit reply but store no hash, so the same evidence
+        # is reviewed again instead of being silenced by the skip above.
+        stored_dict = evidence_dict
+
+        if dry_run or record.get('skipped'):
+            stored_dict = dict(evidence_dict, evidence_hash='')
+
+        write_review_raw(root, cluster, stored_dict, raw)
 
         return {'applied': record.get('applied', []), 'rejected': len(rejected_list),
                 'decisions': len(valid_list), 'needs_review': needs_count,

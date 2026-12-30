@@ -865,6 +865,13 @@ class Sampling:
                 # Member-host lookups for the NCPUS/MEM totals: same
                 # aggregation basis as the TOTAL slot sum (host name -> index)
                 lshosts_index_dic = {host: index for (index, host) in enumerate(lshosts_dic.get('HOST_NAME', []))}
+                # host name -> first row index. The per-queue slot sum below used
+                # to call list.index() once per member host (O(Q*H^2)); the dict
+                # keeps the first occurrence, matching list.index().
+                bhosts_index_dic = {}
+
+                for (index, host) in enumerate(bhosts_dic['HOST_NAME']):
+                    bhosts_index_dic.setdefault(host, index)
 
                 def _queue_resource(queue):
                     """(ncpus, maxmem_gb) summed over the queue's member hosts.
@@ -966,8 +973,8 @@ class Sampling:
                         ncpus, mem_gb = 'N/A', 'N/A'
                     else:
                         for queue_host in queue_host_dic.get(queue, []):
-                            if queue_host in bhosts_dic['HOST_NAME']:
-                                host_index = bhosts_dic['HOST_NAME'].index(queue_host)
+                            if queue_host in bhosts_index_dic:
+                                host_index = bhosts_index_dic[queue_host]
                                 host_max = bhosts_dic['MAX'][host_index]
 
                                 if re.match(r'^\d+$', host_max):
@@ -1481,6 +1488,20 @@ class Sampling:
                 host_list = lsload_dic['HOST_NAME']
                 invalid_utilization_list = []
 
+                # Host name -> first row index. The slot/mem lookups below used
+                # to scan the whole bhosts/lshosts host list once per host
+                # (O(H^2)); the dict keeps the first occurrence, matching the
+                # enumerate()+break it replaces.
+                bhosts_index_dic = {}
+
+                for (index, host_name) in enumerate(bhosts_dic['HOST_NAME']):
+                    bhosts_index_dic.setdefault(host_name, index)
+
+                lshosts_index_dic = {}
+
+                for (index, host_name) in enumerate(lshosts_dic['HOST_NAME']):
+                    lshosts_index_dic.setdefault(host_name, index)
+
                 # slot/cpu/mem are the percentages the GUI already reads. The
                 # raw absolutes (slot_max/slot_used/maxmem_mb/mem_used_mb) are
                 # appended so history keeps the denominator: "80% used" can
@@ -1508,8 +1529,10 @@ class Sampling:
                     slot_max = ''
                     slot_used = ''
 
-                    for (j, host_name) in enumerate(bhosts_dic['HOST_NAME']):
-                        if (host_name == host) and re.match(r'^\d+$', bhosts_dic['NJOBS'][j]) and re.match(r'^\d+$', bhosts_dic['MAX'][j]) and (int(bhosts_dic['MAX'][j]) != 0):
+                    j = bhosts_index_dic.get(host)
+
+                    if j is not None:
+                        if re.match(r'^\d+$', bhosts_dic['NJOBS'][j]) and re.match(r'^\d+$', bhosts_dic['MAX'][j]) and (int(bhosts_dic['MAX'][j]) != 0):
                             slot_utilization = round(int(bhosts_dic['NJOBS'][j]) / int(bhosts_dic['MAX'][j]) * 100, 1)
                             slot_max = bhosts_dic['MAX'][j]
                             slot_used = bhosts_dic['NJOBS'][j]
@@ -1522,8 +1545,6 @@ class Sampling:
                                 else:
                                     slot_utilization = 100.0
 
-                            break
-
                     # Get cpu_utilization
                     cpu_utilization = 0
 
@@ -1535,8 +1556,10 @@ class Sampling:
                     maxmem_mb = ''
                     mem_used_mb = ''
 
-                    for (k, host_name) in enumerate(lshosts_dic['HOST_NAME']):
-                        if (host_name == host) and re.match(r'^(\d+(\.[0-9]+)?)[_]?([MGTmgt])$', lshosts_dic['maxmem'][k]) and re.match(r'^(\d+(\.[0-9]+)?)[_]?([MGTmgt])$', lsload_dic['mem'][i]):
+                    k = lshosts_index_dic.get(host)
+
+                    if k is not None:
+                        if re.match(r'^(\d+(\.[0-9]+)?)[_]?([MGTmgt])$', lshosts_dic['maxmem'][k]) and re.match(r'^(\d+(\.[0-9]+)?)[_]?([MGTmgt])$', lsload_dic['mem'][i]):
                             # Get maxmem with MB
                             maxmem_match = re.match(r'^(\d+(\.[0-9]+)?)[_]?([MGTmgt])$', lshosts_dic['maxmem'][k])
                             maxmem = float(maxmem_match.group(1))
@@ -1566,8 +1589,6 @@ class Sampling:
                             if mem_utilization > 100:
                                 invalid_utilization_list.append(f'{host} mem={mem_utilization}%')
                                 mem_utilization = 100.0
-
-                            break
 
                     value_list = [self.sample_second, self.sample_time, slot_utilization,
                                   cpu_utilization, mem_utilization,
@@ -1783,6 +1804,13 @@ class Sampling:
             cleanup_failures = self.cleanup_db() or 0
             common.bprint(f'Done (cleanup: {time.time() - t_cleanup:.1f}s).', date_format='%Y-%m-%d %H:%M:%S', indent=4)
 
+        # One deadline for the whole sampling round, measured from when the
+        # samplers start (cleanup above must not eat the budget), not a fresh
+        # 600s per child: with N samplers a sequential p.join(timeout=600) would
+        # let a stuck child (or a chain of slow ones) hold the cron slot for
+        # N*600s.
+        sampling_deadline = time.time() + 600
+
         process_list = []
 
         if self.job_sampling and self.user_sampling:
@@ -1853,7 +1881,9 @@ class Sampling:
             # utilization.db (partial host coverage). Wait for the utilization
             # process to finish first
             if utilization_process is not None:
-                utilization_process.join(timeout=600)
+                # Share the round's deadline with the utilization sampler
+                # instead of a fresh 600s wait for this join.
+                utilization_process.join(timeout=max(0, sampling_deadline - time.time()))
 
                 if utilization_process.is_alive():
                     common.bprint('Utilization sampling process timed out, terminating ...', date_format='%Y-%m-%d %H:%M:%S', level='Warning')
@@ -1867,7 +1897,7 @@ class Sampling:
         sampler_failures = 0
 
         for p in process_list:
-            p.join(timeout=600)
+            p.join(timeout=max(0, sampling_deadline - time.time()))
 
             if p.is_alive():
                 common.bprint(f'Sampling process {p.name} timed out, terminating ...', date_format='%Y-%m-%d %H:%M:%S', level='Warning')

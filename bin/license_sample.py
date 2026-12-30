@@ -724,8 +724,14 @@ class Sampling:
             p.start()
             process_list.append(p)
 
+        # One deadline for the whole round, measured from when the samplers
+        # start (cleanup above must not eat the budget), not a fresh 600s per
+        # child: a sequential p.join(timeout=600) would let a chain of slow
+        # samplers hold the cron slot for N*600s.
+        sampling_deadline = time.time() + 600
+
         for p in process_list:
-            p.join(timeout=600)
+            p.join(timeout=max(0, sampling_deadline - time.time()))
 
             if p.is_alive():
                 common.bprint(f'Sampling process {p.name} timed out, terminating ...', date_format='%Y-%m-%d %H:%M:%S', level='Warning')

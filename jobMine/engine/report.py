@@ -823,8 +823,24 @@ def render(root, cluster, profile=None):
                                       ' FROM flow_pending ORDER BY jobs DESC')
     day_paths_list = storage.trace_day_files(base)
     origin_counter = collections.Counter()
+    # mine mirrors each day's origin tally into trace.db meta as origin_<date>
+    # (JSON), so the common case needs no per-day db open. A missing or corrupt
+    # key falls back to scanning that day's origin_stat.
+    origin_meta_dict = {key[7:]: value for key, value in meta_trace_dict.items()
+                        if key.startswith('origin_')}
 
     for day_path in day_paths_list:
+        date = os.path.basename(day_path)[:-3]
+        origin_meta = origin_meta_dict.get(date)
+
+        if origin_meta is not None:
+            try:
+                for origin, jobs in json.loads(origin_meta).items():
+                    origin_counter[origin] += jobs or 0
+                continue
+            except (ValueError, TypeError, AttributeError):
+                pass  # corrupt meta value: fall through to the day-db scan
+
         for origin, jobs in read_rows(day_path, 'SELECT origin, SUM(jobs) FROM origin_stat'
                                                 ' GROUP BY 1'):
             origin_counter[origin] += jobs or 0

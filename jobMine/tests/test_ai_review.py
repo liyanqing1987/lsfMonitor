@@ -302,6 +302,64 @@ class AiReviewTests(unittest.TestCase):
         self.assertEqual(result['applied'], [{'category': 'tool_stage'}])
         apply_mock.assert_called_once()
 
+    def test_run_review_skips_unchanged_evidence(self):
+        config = SimpleNamespace(ai_review=True)
+        evidence = {'items': [{'id': 'review:0'}], 'evidence_hash': 'abc123'}
+
+        with tempfile.TemporaryDirectory() as base:
+            store = os.path.join(base, 'C', 'jobmine')
+            os.makedirs(store)
+
+            with open(os.path.join(store, 'ai_review_last.json'), 'w', encoding='utf-8') as handle:
+                json.dump({'evidence_hash': 'abc123', 'response': '{}'}, handle)
+
+            with mock.patch.object(ai_review, 'load_ai_settings',
+                                   return_value=('http://ai', 'key', 'model')), \
+                 mock.patch.object(ai_review, 'export_evidence', return_value=evidence), \
+                 mock.patch.object(ai_review, 'call_ai') as call_mock, \
+                 mock.patch.object(ai_review, 'apply_review') as apply_mock:
+                result = ai_review.run_review(base, 'C', config)
+
+        self.assertEqual(result.get('skipped'), 'evidence unchanged')
+        call_mock.assert_not_called()
+        apply_mock.assert_not_called()
+
+    def test_run_review_does_not_lock_out_a_skipped_apply(self):
+        config = SimpleNamespace(ai_review=True)
+        evidence = {'items': [{'id': 'review:0'}], 'evidence_hash': 'abc123'}
+        review = {'decisions': [{'id': 'review:0', 'category': 'tool_stage',
+                                 'decision': 'accept', 'confidence': 0.95,
+                                 'proposal': {'tool': 'xrun', 'stage': 'dv'}}]}
+
+        with tempfile.TemporaryDirectory() as base:
+            os.makedirs(os.path.join(base, 'C', 'jobmine'))
+
+            with mock.patch.object(ai_review, 'load_ai_settings',
+                                   return_value=('http://ai', 'key', 'model')), \
+                 mock.patch.object(ai_review, 'export_evidence', return_value=evidence), \
+                 mock.patch.object(ai_review, 'call_ai', return_value=(review, 'raw')), \
+                 mock.patch.object(ai_review, 'validate_review',
+                                   return_value=(review['decisions'], [])), \
+                 mock.patch.object(ai_review, 'apply_review',
+                                   return_value={'applied': [], 'skipped': 'profile_auto_unreadable'}):
+                ai_review.run_review(base, 'C', config)
+
+            stored = ai_review.read_json(os.path.join(base, 'C', 'jobmine', 'ai_review_last.json'))
+            self.assertEqual(stored.get('evidence_hash'), '')
+
+            # The next run with the same evidence must call the model again.
+            with mock.patch.object(ai_review, 'load_ai_settings',
+                                   return_value=('http://ai', 'key', 'model')), \
+                 mock.patch.object(ai_review, 'export_evidence', return_value=evidence), \
+                 mock.patch.object(ai_review, 'call_ai', return_value=(review, 'raw')) as call_mock, \
+                 mock.patch.object(ai_review, 'validate_review',
+                                   return_value=(review['decisions'], [])), \
+                 mock.patch.object(ai_review, 'apply_review',
+                                   return_value={'applied': [], 'skipped': 'profile_auto_unreadable'}):
+                ai_review.run_review(base, 'C', config)
+
+            call_mock.assert_called_once()
+
     def test_run_review_never_raises(self):
         config = SimpleNamespace(ai_review=True)
 

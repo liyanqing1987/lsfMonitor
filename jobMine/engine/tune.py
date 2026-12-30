@@ -270,11 +270,25 @@ class TuneScan:
         self.extension_counter = collections.Counter()
         self.parser_counter = collections.Counter()
         self.jobs = 0
+        # A day's jobs repeat the same command string many times; the skeleton
+        # and payload segment only depend on the command text (the profile is
+        # fixed for one scan), so derive them once per distinct command.
+        self.command_cache = {}
 
     def add(self, command_text, user, cwd, cpu_seconds, job_name):
         self.jobs += 1
         command_text = command_text or ''
-        skeleton = command.skeleton(command_text, self.profile)
+        cached = self.command_cache.get(command_text)
+
+        if cached is None:
+            skeleton_text = command.skeleton(command_text, self.profile)
+            text = command.main_segment(command_text, self.profile)
+            cached = (skeleton_text, text)
+
+            if len(self.command_cache) < 200000:
+                self.command_cache[command_text] = cached
+
+        skeleton, text = cached
         self.counter[skeleton] += 1
 
         if skeleton.startswith('cmd:'):
@@ -297,7 +311,6 @@ class TuneScan:
                 if len(entry['cwd_list']) < 5:
                     entry['cwd_list'].append(cwd or '')
 
-        text = command.main_segment(command_text, self.profile)
         words_list = text.split()
 
         if words_list:

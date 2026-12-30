@@ -322,7 +322,21 @@ def refresh(root, cluster, dates_list, profile, candidates_list, flow_conn):
 
     shadow_patterns = [pattern for pattern, rule in rules_dict.items() if rule['state'] == SHADOW]
 
-    for pattern in sorted(shadow_patterns)[MAX_SHADOW_RULES:]:
+    def shadow_rank(pattern):
+        """Evidence-first order: keep the best-supported shadow candidates."""
+
+        try:
+            metrics_dict = json.loads(rules_dict[pattern].get('metrics') or '{}')
+            jobs = int(metrics_dict.get('jobs') or 0)
+            users = int(metrics_dict.get('users') or 0)
+        except (ValueError, TypeError, AttributeError):
+            jobs, users = 0, 0
+
+        return jobs, users, pattern
+
+    # Trimming by pattern spelling kept whichever name sorted first; rank by
+    # evidence so a promising candidate is not dropped for its alphabet.
+    for pattern in sorted(shadow_patterns, key=shadow_rank)[:max(0, len(shadow_patterns) - MAX_SHADOW_RULES)]:
         rules_dict[pattern]['state'] = RETIRED
         save_rule(flow_conn, rules_dict[pattern])
 

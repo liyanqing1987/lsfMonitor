@@ -76,6 +76,25 @@ def bjobs_uf_seconds(bjobs_uf_time):
         return None
 
 
+# Process-level memo for lsid / LSF_UNIT_FOR_LIMITS. Both are cluster-static
+# probes (lsid: scheduler type + cluster name; badmin/lsf.conf: unit) that the
+# bjobs parser runs before every parse — without a cache every parse pays two
+# extra subprocesses (several calls per GUI refresh / CLI run).
+#
+# The cache key includes the run_command callable itself. In production that is
+# one stable function (a single entry); in tests each patched fixture gets its
+# own key, so one fixture's answer cannot leak into the next case.
+# Only a successful lsid is cached so a transient scheduler failure is retried.
+_LSID_CACHE = {}
+_LSF_UNIT_CACHE = {}
+
+
+def clear_lsf_fact_cache():
+    """Drop the cached lsid / unit answers (call after changing LSF env)."""
+    _LSID_CACHE.clear()
+    _LSF_UNIT_CACHE.clear()
+
+
 class LsfCommandError(RuntimeError):
     """An LSF query failed (non-zero return code) and the caller asked to be told.
 
@@ -463,6 +482,11 @@ def get_lsid_info(command='lsid', timeout=None):
     """
     Get "tool/tool_version/cluster/master" info with command "lsid".
     """
+    cache_key = (common.run_command, command, timeout)
+
+    if cache_key in _LSID_CACHE:
+        return _LSID_CACHE[cache_key]
+
     tool = ''
     tool_version = ''
     cluster = ''
@@ -489,6 +513,11 @@ def get_lsid_info(command='lsid', timeout=None):
             if re.match(r'^.*\s+([\d\.]+),.*$', line):
                 my_match = re.match(r'^.*\s+([\d\.]+),.*$', line)
                 tool_version = my_match.group(1)
+
+    if tool:
+        # Only a successful lsid is cached: an empty tool means the scheduler
+        # probe failed, and the next caller must retry instead of inheriting it.
+        _LSID_CACHE[cache_key] = (tool, tool_version, cluster, master)
 
     return tool, tool_version, cluster, master
 
@@ -1406,6 +1435,11 @@ def get_lsf_unit_for_limits(command='badmin showconf mbd', timeout=None):
     unit_map = {'K': 'KB', 'M': 'MB', 'G': 'GB', 'T': 'TB',
                 'KB': 'KB', 'MB': 'MB', 'GB': 'GB', 'TB': 'TB'}
 
+    cache_key = (common.run_command, command, timeout)
+
+    if cache_key in _LSF_UNIT_CACHE:
+        return _LSF_UNIT_CACHE[cache_key]
+
     # Try badmin command (works in LSF)
     (return_code, stdout, stderr) = common.run_command(command, timeout=timeout)
 
@@ -1415,7 +1449,10 @@ def get_lsf_unit_for_limits(command='badmin showconf mbd', timeout=None):
         if re.match(r'^\s*LSF_UNIT_FOR_LIMITS\s*=\s*(\S+)\s*$', line):
             my_match = re.match(r'^\s*LSF_UNIT_FOR_LIMITS\s*=\s*(\S+)\s*$', line)
             value = my_match.group(1).upper()
-            return unit_map.get(value, value)
+            unit = unit_map.get(value, value)
+            _LSF_UNIT_CACHE[cache_key] = unit
+
+            return unit
 
     # Fallback: read lsf.conf from $LSF_ENVDIR or $LSF_CONFDIR
     lsf_conf = ''
@@ -1439,7 +1476,10 @@ def get_lsf_unit_for_limits(command='badmin showconf mbd', timeout=None):
                     if re.match(r'^\s*LSF_UNIT_FOR_LIMITS\s*=\s*(\S+)\s*$', line):
                         my_match = re.match(r'^\s*LSF_UNIT_FOR_LIMITS\s*=\s*(\S+)\s*$', line)
                         value = my_match.group(1).upper()
-                        return unit_map.get(value, value)
+                        unit = unit_map.get(value, value)
+                        _LSF_UNIT_CACHE[cache_key] = unit
+
+                        return unit
         except Exception:
             pass
 
@@ -1448,10 +1488,14 @@ def get_lsf_unit_for_limits(command='badmin showconf mbd', timeout=None):
     # matches predict.py's fallback and the MB every site here configures.
     (tool, tool_version, cluster, master) = get_lsid_info(timeout=timeout)
 
-    if tool == 'openlava':
-        return 'KB'
+    unit = 'KB' if tool == 'openlava' else 'MB'
 
-    return 'MB'
+    if tool:
+        # Only cache when the scheduler probe succeeded: an empty tool means
+        # lsid failed transiently and the default is a guess, not an answer.
+        _LSF_UNIT_CACHE[cache_key] = unit
+
+    return unit
 
 
 def switch_bjobs_uf_time(bjobs_uf_time, format=''):

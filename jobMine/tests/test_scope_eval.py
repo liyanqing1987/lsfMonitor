@@ -187,6 +187,36 @@ class ScopeEvalTests(unittest.TestCase):
             self.assertEqual(state, 'retired')
             flow_conn.close()
 
+    def test_shadow_trim_keeps_highest_evidence(self):
+        with tempfile.TemporaryDirectory() as base:
+            root = os.path.join(base, 'lsf')
+            flow_conn = self._store(root)
+            # 33 shadow rules: the one with the most jobs must survive trimming
+            # even though its pattern sorts first (and used to be the one cut).
+            patterns_list = [f'/aaa_tb_{index}(?:/|$)' for index in range(32)]
+            patterns_list.append(PATTERN)
+
+            for index, pattern in enumerate(patterns_list):
+                jobs = 1 if pattern == PATTERN else 0
+
+                flow_conn.execute('INSERT INTO scope_rule (pattern, state, since, last_seen,'
+                                  ' pass_count, metrics, updated) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                                  (pattern, 'shadow', '20261103', '', 0,
+                                   json.dumps({'jobs': jobs, 'users': 2}), '20261103'))
+
+            flow_conn.commit()
+            dates_list = ['20261101', '20261102', '20261103']
+            self._insert_jobs(root, dates_list, ['make sim_run'])
+            profile = simple_profile(scope_min_jobs=1000000, scope_min_users=1000000)
+
+            scope_eval.refresh(root, 'C', dates_list, profile, [], flow_conn)
+
+            retired = flow_conn.execute("SELECT pattern FROM scope_rule WHERE state = 'retired'"
+                                        ).fetchall()
+            self.assertEqual(len(retired), 1)
+            self.assertNotIn(PATTERN, [row[0] for row in retired])
+            flow_conn.close()
+
     def test_zero_sample_limit_means_unbounded(self):
         with tempfile.TemporaryDirectory() as base:
             root = os.path.join(base, 'lsf')

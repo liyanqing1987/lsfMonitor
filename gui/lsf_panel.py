@@ -2398,8 +2398,10 @@ Made with ❤️  by LiYanqing
             self.fresh_lsf_info('bhosts_load')
 
             # Max Mem (physical) from lshosts — hard ceiling
-            if ('HOST_NAME' in self.lshosts_dic) and (host in self.lshosts_dic['HOST_NAME']):
-                host_index = self.lshosts_dic['HOST_NAME'].index(host)
+            lshosts_hosts = self.lshosts_dic.get('HOST_NAME', [])
+
+            if host in lshosts_hosts:
+                host_index = lshosts_hosts.index(host)
                 maxmem = self.lshosts_dic['maxmem'][host_index]
 
                 if maxmem not in ('', '-'):
@@ -2822,6 +2824,9 @@ Made with ❤️  by LiYanqing
         bhosts_index_dic = {host: i for (i, host) in enumerate(self.bhosts_dic.get('HOST_NAME', []))}
         lshosts_index_dic = {host: i for (i, host) in enumerate(self.lshosts_dic.get('HOST_NAME', []))}
         lsload_index_dic = {host: i for (i, host) in enumerate(self.lsload_dic.get('HOST_NAME', []))}
+        # Column name -> column index, once per table build. The fallback
+        # repaint below used title_list.index() inside the per-host loop.
+        hosts_col_index_dic = {name: index for (index, name) in enumerate(self.hosts_tab_table_title_list)}
 
         for (i, host) in enumerate(hosts_tab_specified_host_list):
             fatal_error = False
@@ -3111,7 +3116,7 @@ Made with ❤️  by LiYanqing
 
             if self.bhosts_load_dic.get(host, {}).get('Fallback'):
                 for col_name in FALLBACK_COLUMN_NAMES:
-                    cell = self.hosts_tab_table.item(i, self.hosts_tab_table_title_list.index(col_name))
+                    cell = self.hosts_tab_table.item(i, hosts_col_index_dic[col_name])
 
                     if cell is not None:
                         # Red means something is wrong with this value (fatal
@@ -4525,6 +4530,14 @@ Made with ❤️  by LiYanqing
         queue_list.sort()
         queue_list.append('ALL')
 
+        # queue name -> its bqueues row index. The per-row lookup below used
+        # list.index() (O(Q) each, O(Q^2) for the table); dict keeps the first
+        # occurrence, matching list.index().
+        queue_index_dic = {}
+
+        for (queue_index, queue_name) in enumerate(self.bqueues_dic.get('QUEUE_NAME', [])):
+            queue_index_dic.setdefault(queue_name, queue_index)
+
         pend_sum = 0
         run_sum = 0
 
@@ -4533,7 +4546,7 @@ Made with ❤️  by LiYanqing
             index = 0
 
             if i < len(queue_list) - 1:
-                index = self.bqueues_dic['QUEUE_NAME'].index(queue)
+                index = queue_index_dic[queue]
 
             # Fill "QUEUE" item
             j = 0

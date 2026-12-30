@@ -608,5 +608,64 @@ class BhistTerminationTests(unittest.TestCase):
         self.assertEqual(result['exit_code'], '137')
 
 
+class LsfFactCacheTests(unittest.TestCase):
+    """lsid / LSF_UNIT_FOR_LIMITS are cluster-static and cached per process.
+
+    The cache key includes the run_command callable, so a patched test fixture
+    gets its own entry and cannot leak into another case.
+    """
+
+    def setUp(self):
+        common_lsf.clear_lsf_fact_cache()
+        self.addCleanup(common_lsf.clear_lsf_fact_cache)
+
+    def _patched(self, return_value):
+        return patch.object(common, 'run_command', return_value=return_value)
+
+    def test_lsid_is_probed_once_then_cached(self):
+        with self._patched((0, LSID.encode(), b'')) as mock_run:
+            first = common_lsf.get_lsid_info()
+            second = common_lsf.get_lsid_info()
+
+        self.assertEqual(first, ('LSF', '10.1.0.12', 'DEMO_CLUSTER', 'demo-master'))
+        self.assertEqual(first, second)
+        self.assertEqual(mock_run.call_count, 1)
+
+    def test_lsid_failure_is_not_cached(self):
+        with self._patched((1, b'', b'lsid failed')) as mock_run:
+            common_lsf.get_lsid_info()
+            common_lsf.get_lsid_info()
+
+        self.assertEqual(mock_run.call_count, 2)
+
+    def test_unit_is_probed_once_then_cached(self):
+        with self._patched((0, b'LSF_UNIT_FOR_LIMITS = GB\n', b'')) as mock_run:
+            first = common_lsf.get_lsf_unit_for_limits()
+            second = common_lsf.get_lsf_unit_for_limits()
+
+        self.assertEqual(first, 'GB')
+        self.assertEqual(second, 'GB')
+        self.assertEqual(mock_run.call_count, 1)
+
+    def test_clear_cache_forces_reprobe(self):
+        with self._patched((0, LSID.encode(), b'')) as mock_run:
+            common_lsf.get_lsid_info()
+            common_lsf.get_lsid_info()
+            common_lsf.clear_lsf_fact_cache()
+            common_lsf.get_lsid_info()
+
+        self.assertEqual(mock_run.call_count, 2)
+
+    def test_cache_key_separates_fixtures(self):
+        with self._patched((0, LSID.encode(), b'')):
+            first = common_lsf.get_lsid_info()
+
+        with self._patched((0, LSID_VOLCLAVA.encode(), b'')):
+            second = common_lsf.get_lsid_info()
+
+        self.assertEqual(first[0], 'LSF')
+        self.assertEqual(second[0], 'volclava')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -784,14 +784,20 @@ def match_exact_or_fuzzy(keywords, items):
     "VCS-Base-Runtime-Pkg"; a keyword with no exact match still uses fuzzy.
     """
     matched_items = []
+    item_lower_dic = {}
+
+    for item in items:
+        item_lower_dic.setdefault(item, str(item).lower())
 
     for keyword in keywords:
         if keyword in items:
             if keyword not in matched_items:
                 matched_items.append(keyword)
         else:
+            keyword_lower = str(keyword).lower()
+
             for item in items:
-                if re.search(re.escape(keyword.lower()), item.lower()) and item not in matched_items:
+                if (keyword_lower in item_lower_dic[item]) and item not in matched_items:
                     matched_items.append(item)
 
     return matched_items

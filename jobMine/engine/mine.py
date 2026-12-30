@@ -2871,8 +2871,14 @@ def mine_dates(root, cluster, dates_list, profile, stats_dict=None, read_l0=None
 
                                    if outcome in ('tool_error', 'infra_signal',
                                                   'infra_oom', 'infra_kill'))
+                # Mirror this day's origin tally into the global meta so report
+                # can sum origins without opening every day db. Missing/corrupt
+                # values fall back to the day-db scan in report.render.
+                origin_meta = {origin: jobs for (_date, origin, jobs) in origin_rows}
                 storage.set_meta(global_conn, {f'jobs_{date}': len(rows_list),
-                                               f'failed_{date}': failed_count})
+                                               f'failed_{date}': failed_count,
+                                               f'origin_{date}': json.dumps(
+                                                   origin_meta, ensure_ascii=False)})
                 stats_dict['episodes'] = write_episodes(flow_conn, cluster, date, episodes_dict)
                 stats_dict, attribution_dict = write_flows(
                     flow_conn, cluster, date, flows_dict, profile, representatives_dict, stats_dict,

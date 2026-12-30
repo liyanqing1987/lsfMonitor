@@ -13,5 +13,5 @@ import getpass
 VERSION = 'V3.2'
 # Month granularity only (YYYY.MM): one release gathers many incremental
 # changes, so the exact day would be misleading.
-RELEASE_DATE = '2026.12.28'
+RELEASE_DATE = '2026.12.30'
 USER = getpass.getuser()

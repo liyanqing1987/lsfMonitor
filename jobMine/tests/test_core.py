@@ -763,6 +763,24 @@ class ScopeCandidatePatternTests(unittest.TestCase):
         self.assertTrue(any(re.search(pattern, '/proj/Adam_DUT/run') for pattern in patterns_list),
                         '含大写块名的 scope 候选正则必须能匹配自身样本')
 
+    def test_tune_scan_derives_skeleton_once_per_command(self):
+        scan = tune.TuneScan(Profile.load(), set(config_parser.PARSERS))
+        calls_list = []
+        original = command.skeleton
+
+        def counting(text, profile):
+            calls_list.append(text)
+
+            return original(text, profile)
+
+        with mock.patch.object(tune.command, 'skeleton', side_effect=counting):
+            for _ in range(5):
+                scan.add('make run', 'u1', '/proj/tb_a', 10, 'n')
+
+            scan.add('make build', 'u1', '/proj/tb_a', 10, 'n')
+
+        self.assertEqual(sorted(calls_list), ['make build', 'make run'])
+
 
 class StorageAndRecoveryTests(unittest.TestCase):
     def test_schema_creates_current_tables(self):
@@ -976,6 +994,34 @@ class StatsTests(unittest.TestCase):
             flow_conn.close()
 
         self.assertGreater(efficiency, 5.0)
+
+    def test_flow_key_is_derived_once_per_command_and_cwd(self):
+        with tempfile.TemporaryDirectory() as root:
+            flow_conn, _, _ = storage.open_store(root, 'C')
+            day_conn = storage.open_trace_day(root, 'C', '20261025')
+            day_conn.executemany(
+                "INSERT INTO job (job, cluster, date, user, project, queue, command, cwd,"
+                " exit_code, rusage_mem, max_mem, cpu_seconds, started_time, finished_time,"
+                " outcome) VALUES (?, 'C', '20261025', 'u', 'p', 'q', ?, ?, '', '1000',"
+                " '500', '10', 'Mon Oct 25 10:00:00', 'Mon Oct 25 10:01:00', 'success')",
+                [('1', 'make run', '/x'), ('2', 'make run', '/x'), ('3', 'make build', '/y')])
+            day_conn.commit()
+            flow_conn.close()
+            day_conn.close()
+
+            calls_list = []
+            original = stats.aggregate.flow_key
+
+            def counting(command, cwd, profile):
+                calls_list.append((command, cwd))
+
+                return original(command, cwd, profile)
+
+            with mock.patch.object(stats.aggregate, 'flow_key', side_effect=counting):
+                stats.rebuild(root, 'C', Profile.load(), window_days=30,
+                              end_date='20261025', force=True)
+
+        self.assertEqual(sorted(calls_list), [('make build', '/y'), ('make run', '/x')])
 
 
 class SnapshotCleanupTests(unittest.TestCase):

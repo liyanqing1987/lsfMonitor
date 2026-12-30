@@ -237,6 +237,10 @@ def rebuild(root, cluster, profile, window_days=30, end_date='', force=False):
                 yield from buffer_list
 
         captured_failure_count = 0
+        # flow_key runs a regex per scope pattern, and every job in a flow
+        # shares the same (command, cwd): re-derive it once per pair, as mine's
+        # collect_date already does. profile is fixed for this rebuild.
+        flow_key_cache = {}
 
         for (command, cwd, user, project, exit_code, queue, mem_text, date,
              max_mem_text, cpu_seconds, started_time, finished_time, outcome,
@@ -244,7 +248,16 @@ def rebuild(root, cluster, profile, window_days=30, end_date='', force=False):
             if outcome in CAPTURED_FAILURE_OUTCOMES and job in evidence_by_date.get(date, ()):
                 captured_failure_count += 1
 
-            flow_key = aggregate.flow_key(command, cwd, profile)
+            cache_key = (command, cwd)
+            flow_key = flow_key_cache.get(cache_key)
+
+            if flow_key is None:
+                flow_key = aggregate.flow_key(command, cwd, profile)
+
+                # Bounded like mine's cache: a 30-day window can hold many
+                # distinct command strings, and this dict must not grow with it.
+                if len(flow_key_cache) < 200000:
+                    flow_key_cache[cache_key] = flow_key
 
             # flow_day is a per-flow table: keep it in step with mine.write_flows,
             # which never writes noise/gen/junk keys. Queue and runtime tables
